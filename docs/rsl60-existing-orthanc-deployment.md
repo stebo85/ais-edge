@@ -74,6 +74,22 @@ per-edge uploaders; `install.sh` runs the first refresh immediately.
 
 The edge uses upstream's rclone uploader with two transfers and an 80 MiB/s
 bandwidth limit. Management waits 300 seconds for S3 writes to settle.
+
+Keep `xnatUpload.sambaVisit` on management aligned with the edge's
+`ingest.stanford.rawUploads.visit` (both `samba_upload` at Stanford).
+Each new batch for a subject adds files to the same XNAT experiment,
+`<subject>_samba_upload`. The edge checks the union of both manifests,
+copies the data and publishes the combined manifest last. An empty file
+cannot replace a nonempty staged file. A failed transfer keeps the local
+batch available for retry.
+
+The management uploader checks resource-relative paths, sizes and available
+XNAT digests, then uploads only missing files. Earlier batches may remain
+in XNAT. A conflict leaves the complete XNAT file untouched and keeps the
+batch for investigation. Compare the staged file with the raw archive
+before resolving a conflict. The Stanford adapter also allows 60 seconds
+for XNAT alias login. Test it against the pinned image when upgrading.
+
 The verified reclaimer checks XNAT delivery, then copies the session to
 `uploaded/<UTC timestamp>/<session>/`. It compares archive paths and byte sizes,
 and confirms that the staged object listing did not change during copying,

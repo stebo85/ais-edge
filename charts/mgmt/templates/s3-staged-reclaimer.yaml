@@ -57,6 +57,10 @@ data:
          in CI and lets it be run against mocks. */}}
   reclaim-staged.sh: |
     {{- $root.Files.Get "files/reclaim-staged.sh" | nindent 4 }}
+  {{- if $root.Values.xnatUpload.sambaVisit }}
+  stanford_raw.py: |
+    {{- $root.Files.Get "files/stanford_raw.py" | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -134,6 +138,10 @@ spec:
                   value: {{ $root.Values.xnatUpload.prefix | quote }}
                 - name: ARCHIVE_PREFIX
                   value: {{ $root.Values.xnatUpload.archivePrefix | quote }}
+                {{- with $root.Values.xnatUpload.sambaVisit }}
+                - name: SAMBA_VISIT
+                  value: {{ . | quote }}
+                {{- end }}
                 - name: RECLAIM
                   value: {{ $root.Values.dataPolicy.derived.s3Staged.reclaim | quote }}
                 - name: MIN_AGE

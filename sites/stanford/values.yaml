@@ -24,6 +24,7 @@ seaweedfs:
 xnatUpload:
   waitPeriod: 300
   archivePrefix: uploaded
+  sambaVisit: samba_upload
   projectProvisioning:
     enabled: true
     sourceGroupOwner: true

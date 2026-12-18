@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import copy
 import datetime
+import hashlib
 import importlib.util
 import io
 import json
@@ -28,6 +29,8 @@ def load(name, path):
 
 ingest = load("stanford_ingest", "charts/edge/files/stanford-ingest.py")
 projects = load("stanford_projects", "charts/mgmt/files/stanford-projects.py")
+append = load("stanford_append", "charts/edge/files/stanford-append.py")
+raw = load("stanford_raw", "charts/mgmt/files/stanford_raw.py")
 CONFIG = {"fallbackProject": "misc", "routing": {"enabled": True, "field": "PatientID",
           "visitFields": ["AccessionNumber", "StudyID", "StudyInstanceUID"]}}
 
@@ -222,6 +225,89 @@ class ProvisioningTests(unittest.TestCase):
         self.assertFalse(any("/data/users/" in url for url in xnat.puts))
 
 
+class AppendTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = Path(temp.name) / "batch"
+        self.remote = Path(temp.name) / "staged"
+        self.root = "1.SambaUpload/FILES"
+        self.manifest = self.root + "/__MANIFEST__.json"
+        self.first = {"meas/a/raw.bin": b"existing"}
+        self.second = {"meas/b/raw.bin": b"new", "empty": b""}
+        self.write_batch(self.source, self.second)
+        self.write_batch(self.remote, self.first)
+
+    def write_batch(self, directory, files):
+        for path, data in files.items():
+            dest = directory / self.root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        (directory / "__METADATA__.json").write_text(json.dumps({"Source": "samba-upload"}))
+        (directory / self.manifest).write_text(json.dumps({
+            "datatype": "generic/file-set", "checksums": {
+                path: hashlib.md5(data).hexdigest() for path, data in files.items()}}))
+
+    def publish(self):
+        with patch.dict(os.environ, RCLONE_CONFIG=os.devnull):
+            append.publish(self.source, str(self.remote), ["--copy-links", "--log-level", "ERROR"])
+
+    @unittest.skipUnless(shutil.which("rclone"), "rclone unavailable")
+    def test_rclone_merge_and_retry_after_interrupted_manifest_write(self):
+        original = (self.remote / self.manifest).read_bytes()
+        self.publish()
+        merged = (self.remote / self.manifest).read_bytes()
+        self.assertEqual(json.loads(merged)["checksums"], {
+            path: hashlib.md5(data).hexdigest() for path, data in {**self.first, **self.second}.items()})
+        (self.remote / self.manifest).write_bytes(original)
+        self.publish()
+        self.assertEqual((self.remote / self.manifest).read_bytes(), merged)
+        self.assertEqual((self.remote / self.root / "meas/a/raw.bin").read_bytes(), b"existing")
+        self.assertEqual(set(json.loads((self.source / self.manifest).read_bytes())["checksums"]),
+                         set(self.second))
+
+    def test_empty_replacement_and_unlisted_staged_data_block_copy(self):
+        with patch.object(append, "listing", return_value={"meas/a/raw.bin": 8}), \
+                patch.object(append.subprocess, "run") as transfer:
+            with self.assertRaisesRegex(ValueError, "does not cover"):
+                self.publish()
+            self.write_batch(self.source, {**self.second, "meas/a/raw.bin": b""})
+            with self.assertRaisesRegex(ValueError, "empty file"):
+                self.publish()
+            transfer.assert_not_called()
+
+    def test_reclaimer_requires_resource_relative_paths_and_sizes(self):
+        prefix = "staged/p.s.samba_upload/"
+        listing = {"Contents": [{"Key": prefix + str(p.relative_to(self.source)), "Size": p.stat().st_size}
+                                for p in self.source.rglob("*") if p.is_file()]}
+
+        def sidecar(args):
+            return (self.source / args[3].split(prefix)[1]).read_bytes()
+
+        def verify(rows):
+            payload = json.dumps({"ResultSet": {"Result": rows}}).encode()
+            with patch.dict(os.environ, XNAT_SERVER="https://example", XNAT_JSESSION="test"), \
+                    patch.object(raw.subprocess, "check_output", side_effect=sidecar), \
+                    patch.object(raw, "urlopen", return_value=io.BytesIO(payload)) as get:
+                raw.verify_archive("p.s.samba_upload", "bucket", prefix, listing)
+                self.assertEqual(get.call_args.args[0].full_url,
+                                 "https://example/data/projects/p/subjects/s/experiments/s_samba_upload"
+                                 "/scans/1/resources/FILES/files?format=json")
+
+        rows = [{"URI": "/resource/files/meas/b/raw.bin", "Size": "3"},
+                {"URI": "/resource/files/empty", "Size": "0"},
+                {"URI": "/resource/files/earlier", "Size": "5"}]
+        verify(rows)
+        for change in ({"URI": "/resource/files/meas/a/raw.bin"}, {"Size": "2"}, {"digest": "a"*32}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify([{**rows[0], **change}, *rows[1:]])
+        with self.assertRaises(ValueError):
+            verify(rows[:1])
+        listing["Contents"].append({"Key": prefix + self.root + "/unlisted", "Size": 0})
+        with self.assertRaises(ValueError):
+            verify(rows)
+
+
 class ArchiveTests(unittest.TestCase):
     def run_archive(self, scenario):
         script = (ROOT / "charts/mgmt/files/reclaim-staged.sh").read_text()
@@ -231,6 +317,9 @@ class ArchiveTests(unittest.TestCase):
             env = {**os.environ, "SCENARIO": scenario, "CALL_LOG": str(temp / "calls"),
                    "ARCHIVE_PREFIX": "uploaded", "S3_PREFIX": "staged", "STATE_PREFIX": ".reclaim-state",
                    "S3_BUCKET": "ingest-bucket", "FILER_ENDPOINT": "http://filer", "HTTP_TIMEOUT": "5"}
+            if scenario == "new-write":
+                env["raw_snapshot"] = json.dumps({"Contents": [
+                    {"Key": "staged/p.s.v/data.bin", "Size": 3, "ETag": "older", "LastModified": "same"}]})
             stub = r'''
 aws() {
     printf '%s\n' "$*" >> "$CALL_LOG"
@@ -264,6 +353,11 @@ jlog() { :; }
 
     def test_incomplete_archive_never_deletes_staging(self):
         result, calls = self.run_archive("mismatch")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("DELETE", calls)
+
+    def test_changed_since_xnat_verification_never_deletes_staging(self):
+        result, calls = self.run_archive("new-write")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("DELETE", calls)
 
@@ -350,6 +444,22 @@ class ChartContractTests(unittest.TestCase):
         self.assertEqual(config["rawUploads"]["allowedProjects"], [])
         policy = edge[("ConfigMap", "edge-data-policy")]["data"]["stages.tsv"]
         self.assertIn("originals.stanfordRawArchive", policy)
+
+    def test_samba_append_wiring(self):
+        edge, mgmt = self.renders["edge"], self.renders["mgmt"]
+        uploader = edge[("Deployment", "edge-s3-uploader")]["spec"]["template"]["spec"]["containers"][0]
+        upload = mgmt[("Deployment", "mgmt-upload-edge-rsl60")]["spec"]["template"]["spec"]
+        container, = [c for c in upload["containers"] if c["name"] == "upload"]
+        job = mgmt[("CronJob", "mgmt-reclaim-edge-rsl60")]["spec"]["jobTemplate"]
+        cleanup = job["spec"]["template"]["spec"]["containers"][0]
+        for workload in (uploader, container, cleanup):
+            self.assertIn({"name": "SAMBA_VISIT", "value": "samba_upload"}, workload["env"])
+        self.assertIn("stanford-append.py", edge[("ConfigMap", "edge-s3-uploader")]["data"])
+        self.assertEqual(container["command"], ["python3", "/etc/stanford/stanford-upload.py", "upload"])
+        scripts = mgmt[("ConfigMap", "mgmt-samba-upload")]["data"]
+        self.assertIn("stanford-upload.py", scripts)
+        self.assertEqual(scripts["stanford_raw.py"],
+                         mgmt[("ConfigMap", "mgmt-reclaim-edge-rsl60")]["data"]["stanford_raw.py"])
 
     def test_provisioner_bucket_and_credentials_match_uploader(self):
         upload = self.renders["mgmt"][("Deployment", "mgmt-upload-edge-rsl60")]

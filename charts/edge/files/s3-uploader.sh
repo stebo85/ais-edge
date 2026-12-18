@@ -213,7 +213,7 @@ while true; do
 
         # Internal directories created by xnat-ingest, not sessions.
         case "$session_name" in
-            __build__|__invalid__|__metadata__|'*') continue ;;
+            __build__|__samba_build__|__invalid__|__metadata__|'*') continue ;;
         esac
 
         # Settle guard: assign may still be writing into this session.
@@ -289,7 +289,11 @@ while true; do
         #
         # A dangling link under --copy-links is a hard error (exit 6, measured),
         # which lands in the else branch — no state file, no reclaim.
-        if rclone copy "$session_dir" "sw:${S3_BUCKET}/${S3_PREFIX}/${session_name}/" \
+        transfer=(rclone copy)
+        if [ -n "${SAMBA_VISIT:-}" ] && [[ "$session_name" == *."$SAMBA_VISIT" ]]; then
+            transfer=(python3 /scripts/stanford-append.py)
+        fi
+        if "${transfer[@]}" "$session_dir" "sw:${S3_BUCKET}/${S3_PREFIX}/${session_name}/" \
              --copy-links --transfers "${S3_TRANSFERS:-4}" --bwlimit "${S3_BANDWIDTH_LIMIT:-off}" --checkers 8 --retries 3 --log-level ERROR; then
             duration=$(( $(date +%s) - start_ts ))
             jlog upload_completed "$session_name" "" \
@@ -308,7 +312,7 @@ while true; do
             fi
         else
             duration=$(( $(date +%s) - start_ts ))
-            jlog upload_failed "$session_name" "rclone copy non-zero exit; will retry next cycle" \
+            jlog upload_failed "$session_name" "transfer or manifest check failed; will retry next cycle" \
                 ",\"bytes\":${bytes},\"files\":${files},\"dicoms\":${dicoms},\"duration_s\":${duration}"
         fi
     done

@@ -4,6 +4,7 @@ Both enabled would push every session into XNAT twice, which is why the mode
 is a single enum rather than two booleans.
 */ -}}
 {{- if eq .Values.upload.mode "s3" }}
+{{- $raw := and .Values.ingest.stanford.enabled .Values.ingest.stanford.rawUploads.enabled }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,6 +18,10 @@ data:
          a real file means `bash -n` can lint it in CI. */}}
   s3-uploader.sh: |
     {{- .Files.Get "files/s3-uploader.sh" | nindent 4 }}
+  {{- if $raw }}
+  stanford-append.py: |
+    {{- .Files.Get "files/stanford-append.py" | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -52,6 +57,9 @@ spec:
         # hashing the file is more precise anyway: the pod rolls exactly when
         # the uploader logic changes.
         checksum/script: {{ .Files.Get "files/s3-uploader.sh" | sha256sum }}
+        {{- if $raw }}
+        checksum/stanford-append: {{ .Files.Get "files/stanford-append.py" | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -115,6 +123,10 @@ spec:
               value: {{ include "edge.s3Bucket" . | quote }}
             - name: S3_PREFIX
               value: {{ .Values.upload.s3.prefix | quote }}
+            {{- if $raw }}
+            - name: SAMBA_VISIT
+              value: {{ .Values.ingest.stanford.rawUploads.visit | quote }}
+            {{- end }}
             - name: ASSIGNED_DIR
               value: {{ include "edge.uploadSourceDir" . }}
             - name: STATE_DIR

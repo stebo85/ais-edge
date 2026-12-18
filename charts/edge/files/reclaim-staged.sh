@@ -800,7 +800,11 @@ archive_session() {
     fi
     dest="${ARCHIVE_PREFIX}/$(date -u +%Y%m%dT%H%M%SZ)/${session}/"
     scratch=$(mktemp -d) || return 1
-    if ! aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "${S3_PREFIX}/${session}/" --output json > "$scratch/before.json"; then
+    # For a Samba append, compare the post-copy listing to the exact objects
+    # verified against XNAT. A fresh baseline could include an unchecked batch.
+    if [ -n "${raw_snapshot:-}" ]; then
+        printf '%s\n' "$raw_snapshot" > "$scratch/before.json" || { rm -rf "$scratch"; return 1; }
+    elif ! aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "${S3_PREFIX}/${session}/" --output json > "$scratch/before.json"; then
         rm -rf "$scratch"; echo "archive source listing failed"; return 1
     fi
     if ! aws s3 cp "s3://${S3_BUCKET}/${S3_PREFIX}/${session}/" "s3://${S3_BUCKET}/${dest}" --recursive --no-progress --only-show-errors; then
@@ -820,8 +824,10 @@ def objects(name, prefix):
 before = objects("before.json", source)
 after = objects("after.json", source)
 archive = objects("archive.json", dest)
-assert before == after, "source changed during archival"
-assert {key: value[0] for key, value in before.items()} == {key: value[0] for key, value in archive.items()}, "archive paths or bytes differ"
+if before != after:
+    raise ValueError("source changed during archival")
+if {key: value[0] for key, value in before.items()} != {key: value[0] for key, value in archive.items()}:
+    raise ValueError("archive paths or bytes differ")
 ARCHIVE_CHECK
     then
         rm -rf "$scratch"; echo "archive verification failed; staged source retained"; return 1
@@ -1050,6 +1056,7 @@ while IFS= read -r session; do
         break
     fi
 
+    raw_snapshot=""
     count=$(st_object_count "$session")
     if [ "$count" = "ERR" ]; then
         keep "$session" "listing_failed" "could not count objects — never delete on uncertainty"
@@ -1128,7 +1135,18 @@ while IFS= read -r session; do
         skipped=$((skipped + 1)); continue
     fi
 
-    if [ "$VERIFY_XNAT" = "true" ]; then
+    if [ "$STORAGE" = s3 ] && [ -n "${SAMBA_VISIT:-}" ] && [[ "$session" == *."$SAMBA_VISIT" ]]; then
+        # A raw session accumulates batches. Earlier files in XNAT are valid
+        # but must never compensate for a missing or truncated staged path.
+        prefix="${S3_PREFIX}/${session}/"
+        if ! raw_snapshot=$(aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$prefix" --output json) ||
+           ! XNAT_JSESSION="$XNAT_JSESSION" python3 "$(dirname "$0")/stanford_raw.py" \
+                "$session" "$S3_BUCKET" "$prefix" <<< "$raw_snapshot"; then
+            keep "$session" "incomplete_in_xnat" "could not verify the staged Samba manifest, paths and sizes against XNAT"
+            kept=$((kept + 1)); continue
+        fi
+        jlog reclaim_confirmed "$session" "XNAT holds all staged Samba paths at their expected sizes"
+    elif [ "$VERIFY_XNAT" = "true" ]; then
         # COUNT AND BYTES, not names. See xnat_totals for why: no file-listing
         # endpoint on this XNAT returns rows, so there are no names to compare.
         # What is compared is exact on both sides — the same number of files and

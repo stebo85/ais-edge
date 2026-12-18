@@ -58,6 +58,21 @@ metadata:
 # under `default` with a mounted token would hand an image we do not build a
 # usable API credential for no reason.
 automountServiceAccountToken: false
+{{- if .Values.xnatUpload.sambaVisit }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mgmt.fullname" . }}-samba-upload
+  namespace: {{ .Values.xnatUpload.namespace }}
+  labels:
+    {{- include "mgmt.labels" . | nindent 4 }}
+data:
+  stanford_raw.py: |
+    {{- .Files.Get "files/stanford_raw.py" | nindent 4 }}
+  stanford-upload.py: |
+    {{- .Files.Get "files/stanford-upload.py" | nindent 4 }}
+{{- end }}
 {{- $root := . }}
 {{- range $edge := .Values.edges }}
 {{- $bucket := include "mgmt.edgeBucket" (list $root $edge) }}
@@ -101,27 +116,34 @@ spec:
         # dashboards select component="upload" in namespace xnat-upload.
         # Renaming either disables them with no error anywhere.
         component: upload
-      {{- if $root.Values.xnatUpload.projectProvisioning.enabled }}
+      {{- if or $root.Values.xnatUpload.projectProvisioning.enabled $root.Values.xnatUpload.sambaVisit $root.Values.podAnnotations }}
       annotations:
+        {{- if $root.Values.xnatUpload.sambaVisit }}
+        checksum/samba-upload: {{ printf "%s%s" ($root.Files.Get "files/stanford_raw.py") ($root.Files.Get "files/stanford-upload.py") | sha256sum }}
+        {{- end }}
+        {{- if $root.Values.xnatUpload.projectProvisioning.enabled }}
         checksum/project-provisioner: {{ printf "%s%s" (toJson $root.Values.xnatUpload.projectProvisioning) ($root.Files.Get "files/stanford-projects.py") | sha256sum }}
+        {{- end }}
         {{- with $root.Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- else }}
-      {{- with $root.Values.podAnnotations }}
-      annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
       {{- end }}
     spec:
       serviceAccountName: {{ include "mgmt.fullname" $root }}-xnat-upload
       automountServiceAccountToken: false
       {{- include "mgmt.schedulingRules" $root | nindent 6 }}
-      {{- if $root.Values.xnatUpload.projectProvisioning.enabled }}
+      {{- if or $root.Values.xnatUpload.projectProvisioning.enabled $root.Values.xnatUpload.sambaVisit }}
       volumes:
+        {{- if $root.Values.xnatUpload.sambaVisit }}
+        - name: samba-upload
+          configMap:
+            name: {{ include "mgmt.fullname" $root }}-samba-upload
+        {{- end }}
+        {{- if $root.Values.xnatUpload.projectProvisioning.enabled }}
         - name: project-provisioner
           configMap:
             name: {{ include "mgmt.fullname" $root }}-project-provisioner
+        {{- end }}
       {{- end }}
       containers:
         {{- if $root.Values.xnatUpload.projectProvisioning.enabled }}
@@ -169,8 +191,13 @@ spec:
         - name: upload
           image: "{{ $root.Values.xnatUpload.image.repository }}:{{ $root.Values.xnatUpload.image.tag }}"
           imagePullPolicy: {{ $root.Values.xnatUpload.image.pullPolicy }}
-          # xnat-ingest loops internally via --loop; no bash wrapper needed.
+          {{- if $root.Values.xnatUpload.sambaVisit }}
+          command: ["python3", "/etc/stanford/stanford-upload.py", "upload"]
+          volumeMounts:
+            - {name: samba-upload, mountPath: /etc/stanford, readOnly: true}
+          {{- else }}
           command: ["xnat-ingest", "upload"]
+          {{- end }}
           args:
             - "s3://{{ $bucket }}/{{ $root.Values.xnatUpload.prefix }}"
             # $(VAR) is expanded by the kubelet from the env below, so the XNAT
@@ -194,6 +221,10 @@ spec:
             - "--dont-verify-ssl"
             {{- end }}
           env:
+            {{- with $root.Values.xnatUpload.sambaVisit }}
+            - name: SAMBA_VISIT
+              value: {{ . | quote }}
+            {{- end }}
             - name: XINGEST_HOST
               valueFrom:
                 secretKeyRef:

@@ -420,6 +420,9 @@ xnatUpload:
   prefix: staged
   # Preserve verified uploads here before the reclaimer removes staged data.
   archivePrefix: ""
+  # Match ingest.stanford.rawUploads.visit on edges that append Samba batches.
+  # Empty keeps the standard xnat-ingest upload and verification paths.
+  sambaVisit: ""
   region: us-east-1
 
   loop: 60

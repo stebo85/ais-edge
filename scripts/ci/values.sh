@@ -1250,6 +1250,7 @@ EOF
 
 cat >"$V/mgmt-stanford.yaml" <<'EOF'
 xnatUpload:
+  sambaVisit: samba_upload
   projectProvisioning: {enabled: true, ownerUsers: [brosnan, sciget]}
   tokenRefresh: {enabled: true}
   archivePrefix: uploaded

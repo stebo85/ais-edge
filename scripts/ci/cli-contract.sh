@@ -93,6 +93,8 @@ def walk(o):
         for key in ('containers', 'initContainers'):
             for c in (o.get(key) or []):
                 cmd = c.get('command') or []
+                if cmd[:2] == ['python3', '/etc/stanford/stanford-upload.py']:
+                    cmd = ['xnat-ingest'] + cmd[2:]
                 if cmd[:1] == ['xnat-ingest']:
                     sub = cmd[1] if len(cmd) > 1 else ''
                     argv = ' '.join(str(a) for a in (c.get('args') or []))
