@@ -54,6 +54,36 @@ class ArchiveCompletionTests(unittest.TestCase):
     def test_metadata_alone_is_incomplete(self):
         self.assertFalse(self.check_files({'METADATA.yaml': 10, '1.Raw/FILES/MANIFEST.json': 30}, {}))
 
+    def check_scan_resources(self, staged, resources, missing_status=200):
+        def get(uri, **_kwargs):
+            name = uri.split('/files?', 1)[0].rsplit('/', 1)[-1]
+            rows = [{'URI': '/resource/files/' + path, 'Size': str(size)}
+                    for path, size in resources.get(name, {}).items()]
+            return SimpleNamespace(status_code=200 if name in resources else missing_status,
+                                   json=lambda: {'ResultSet': {'Result': rows}})
+        objects = [{'Key': self.prefix + key, 'Size': size} for key, size in staged.items()]
+        session = SimpleNamespace(id='XNAT_TEST', xnat_session=SimpleNamespace(get=get))
+        return self.matches(session, objects, self.prefix)
+
+    def test_dicom_stored_as_secondary_is_complete(self):
+        # XNAT may answer 200 with no rows, or 404, for the absent DICOM resource.
+        for status in (200, 404):
+            with self.subTest(status=status):
+                self.assertTrue(self.check_scan_resources(
+                    {'8.relB1/DICOM/a.dcm': 100}, {'secondary': {'a.dcm': 100}}, status))
+
+    def test_secondary_must_hold_every_file_with_matching_size(self):
+        staged = {'8.relB1/DICOM/a.dcm': 100, '8.relB1/DICOM/b.dcm': 100}
+        for remote in ({'a.dcm': 100}, {'a.dcm': 100, 'b.dcm': 20}):
+            with self.subTest(remote=remote):
+                self.assertFalse(self.check_scan_resources(staged, {'secondary': remote}))
+
+    def test_secondary_is_not_accepted_for_other_resources(self):
+        self.assertFalse(self.check_scan_resources(
+            {'8.Raw/FILES/a.dat': 100}, {'secondary': {'a.dat': 100}}))
+        self.assertFalse(self.check_scan_resources(
+            {'DICOM/a.dcm': 100}, {'secondary': {'a.dcm': 100}}))
+
 
 if __name__ == '__main__':
     unittest.main()

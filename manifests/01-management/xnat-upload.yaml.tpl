@@ -837,18 +837,28 @@ spec:
                           return False
                       expected_resources.setdefault(resource_uri, {})[relative] = obj['Size']
 
-                  for resource_uri, expected in expected_resources.items():
+                  def resource_mismatches(resource_uri, expected):
                       response = xsession.xnat_session.get(
                           resource_uri + '/files?format=json', accepted_status=(200, 404),
                       )
                       if response.status_code == 404:
-                          return False
+                          return list(expected)
                       rows = response.json().get('ResultSet', {}).get('Result', [])
                       actual = {
                           urllib.parse.unquote(row['URI'].split('/files/', 1)[-1]): int(row['Size'])
                           for row in rows
                       }
-                      mismatched = [path for path, size in expected.items() if actual.get(path) != size]
+                      return [path for path, size in expected.items() if actual.get(path) != size]
+
+                  for resource_uri, expected in expected_resources.items():
+                      mismatched = resource_mismatches(resource_uri, expected)
+                      # The uploader's classification patch stores non-image and
+                      # Enhanced MR Color scan DICOMs in XNAT's "secondary" resource.
+                      # Accept that copy only if every path and size matches.
+                      parent, _, name = resource_uri.rpartition('/')
+                      if mismatched and '/scans/' in parent and name.casefold() == 'dicom':
+                          if not resource_mismatches(parent + '/secondary', expected):
+                              continue
                       if mismatched:
                           print(f'archive skip {prefix}: missing or size-mismatched XNAT files '
                                 f'in {resource_uri}: {mismatched[:3]}')

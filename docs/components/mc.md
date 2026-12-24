@@ -168,6 +168,12 @@ relative path and byte size in XNAT. A total session file count alone cannot pro
 that an appended batch reached XNAT. Source checksum validation remains enabled.
 The durable code is in `manifests/01-management/xnat-upload.yaml.tpl`.
 
+The uploader stores non-image and Enhanced MR Color scan DICOMs under XNAT's
+`secondary` resource although they are staged as `DICOM`. The archive check
+accepts that copy only when every path and size matches. Without this, a fully
+uploaded session stays in `staged/`, is downloaded again on every pass and
+raises the `ingest-backlog` alert (seen 2026-12-22 to 2026-12-24).
+
 On 2026-12-18, `phasestab.PS_agar_phantom.samba_upload` was recovered after a
 seven-file staged resource was left with a two-file manifest. The existing
 3,556,274,176-byte FID36322 XNAT file was retained with user approval instead of
