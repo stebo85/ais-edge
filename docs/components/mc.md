@@ -13,9 +13,13 @@ The S3 uploader on every edge worker. We run `mc` inside a tiny
 DaemonSet pod (`s3-uploader`) that loops every 30 seconds:
 1. Scan `/data/staging/*/` for completed session directories
 2. `mc mirror --overwrite` each session into
-   `s3://ingest-bucket/staged/<session>/`
-3. On success, `rm -rf` the local copy
-4. Emit a JSON log line per event
+   `s3://ingest-bucket/incoming/<edge>/<session>/`
+3. On success, publish a `.upload_complete` marker object (`mc pipe`);
+   the central `xnat-ingest-upload` wrapper promotes the session to
+   `staged/<session>/` with a SeaweedFS filer metadata-only move (no
+   second byte copy) and sweeps the marker
+4. Then `rm -rf` the local copy
+5. Emit a JSON log line per event
 
 Why not write the upload logic in Python (as part of xnat-ingest)?
 Three reasons:
@@ -40,7 +44,8 @@ Three reasons:
 - Cluster: each edge child cluster
 - Namespace: `xnat-ingest`
 - Workload: Deployment `s3-uploader` (one replica)
-- Image: `minio/mc:latest`
+- Image: `docker.io/minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727`
+- Pull policy: `IfNotPresent`
 - Hostnames resolved via `hostAliases` (no in-cluster DNS for
   aisedge.local hostnames inside this pod)
 
@@ -137,3 +142,42 @@ KUBECONFIG=kubeconfig-edge-dev kubectl exec -n xnat-ingest \
   with metered links
 - Compression of DICOMs before upload (lossless) — DICOMs are usually
   already compressed but small headers add up
+
+## Image-pull recovery on rsl60 (2026-12-08)
+
+The uploader was stuck in `ImagePullBackOff` from 2026-12-03 while
+`minio/mc:latest` used the implicit `Always` pull policy. The sorter and
+local heartbeats stayed healthy, but both published heartbeats became stale
+and nine sessions accumulated in staging. Pinning the already-cached image
+digest above with `IfNotPresent` restored the uploader. Keep the same pin
+and policy in the deployment template so a later deployment retains the fix.
+New nodes still need registry access to obtain the image initially.
+
+
+## Appended batches and manifest validation
+
+The central uploader merges checksum entries from both resource manifests when
+an incoming batch targets a session that is still staged. It validates complete
+path coverage before moving files, retains incoming manifests until the merged
+manifests commit, and refuses a zero-byte replacement for a non-empty staged
+file. An interrupted merge can reconstruct the union from the retained manifests.
+A blocked batch remains in `incoming/` and is logged as `promotion blocked`.
+
+Before retiring a staged copy, the central uploader verifies every resource file's
+relative path and byte size in XNAT. A total session file count alone cannot prove
+that an appended batch reached XNAT. Source checksum validation remains enabled.
+The durable code is in `manifests/01-management/xnat-upload.yaml.tpl`.
+
+On 2026-12-18, `phasestab.PS_agar_phantom.samba_upload` was recovered after a
+seven-file staged resource was left with a two-file manifest. The existing
+3,556,274,176-byte FID36322 XNAT file was retained with user approval instead of
+its staged zero-byte replacement. Two missing files were imported and all seven
+archive paths, sizes, and MD5 hashes were verified. The unchanged original staged
+objects and audit are retained under
+`s3://ingest-bucket/recovery/20261218-ingest-backlog/` outside uploaded retention.
+The platform monitor reported zero active issues on its 04:00 UTC run.
+
+The wrapper also raises xnatpy's alias-token landing-page login timeout from ten
+to sixty seconds. During this recovery the ten-second login request repeatedly
+timed out while direct authenticated REST calls remained responsive; the patch
+changes only that client's startup timeout and keeps its authentication flow.

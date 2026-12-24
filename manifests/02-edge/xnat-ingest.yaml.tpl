@@ -43,7 +43,7 @@ data:
       mkdir -p "${sort_output}"
 
       python3 /opt/ais-edge-sort-wrapper/stage-samba-uploads.py \
-        /samba-xnat-upload /data/staging /samba-xnat-upload-done || \
+        /samba-xnat-upload /data/staging /samba-xnat-upload-done "$@" || \
         echo "samba upload staging failed; continuing with DICOM sort loop" >&2
 
       python3 /opt/ais-edge-sort-wrapper/auto-label-studies.py "$@" || \
@@ -70,7 +70,9 @@ data:
     import os
     import re
     import sys
+    import time
     import urllib.parse
+    from pathlib import Path
 
     import requests
 
@@ -104,6 +106,19 @@ data:
     ).lower() in {"1", "true", "yes", "on"}
     fallback_project = option("--project-id", "misc")
     batch_size = int(os.environ.get("AIS_EDGE_AUTO_IMPORT_BATCH_SIZE", "10"))
+    wait_period = int(
+        os.environ.get(
+            "AIS_EDGE_AUTO_IMPORT_WAIT_PERIOD",
+            os.environ.get("INGEST_WAIT_PERIOD", "60"),
+        )
+    )
+    state_path = Path(
+        os.environ.get(
+            "AIS_EDGE_AUTO_IMPORT_STATE_PATH",
+            "/data/staging/__metadata__/auto-label-state.json",
+        )
+    )
+    health_path = state_path.parent / "edge-ingest-auto-label-health.json"
     route_re = re.compile(r"^(?P<subject>[^@/]+)@(?P<group>[^/]+)/(?P<project>[^/]+)$")
     allowed_projects = {
         value.strip()
@@ -141,14 +156,274 @@ data:
         response.raise_for_status()
         return response.json()
 
+    state_reset_events = []
+
+    def load_state():
+        if not state_path.exists():
+            return {}
+        try:
+            payload = json.loads(state_path.read_text())
+            if not isinstance(payload, dict):
+                raise ValueError("state root is not an object")
+            return payload
+        except Exception as exc:
+            event = {
+                "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "message": f"failed to read state: {exc}",
+            }
+            state_reset_events.append(event)
+            log("auto_label_state_reset", **event)
+            return {}
+
+    def save_state(state):
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = state_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True))
+        tmp_path.replace(state_path)
+
+    def health_state_entry(study_id, entry, timestamp_key):
+        timestamp = float(entry.get(timestamp_key, 0))
+        if timestamp <= 0:
+            return {
+                "study": study_id,
+                "since": None,
+                "age_s": None,
+            }
+        snapshot = entry.get("snapshot") or {}
+        return {
+            "study": study_id,
+            "since": datetime.datetime.fromtimestamp(
+                timestamp, tz=datetime.timezone.utc
+            ).isoformat(),
+            "age_s": max(0, int(time.time() - timestamp)),
+            "series": snapshot.get("series_count"),
+            "instances": snapshot.get("instance_count"),
+        }
+
+    def save_health(fallback_studies, blocked_studies, current_state):
+        health_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = health_path.with_suffix(".tmp")
+        previous_reset = None
+        if health_path.exists():
+            try:
+                previous_payload = json.loads(health_path.read_text())
+                previous_reset = previous_payload.get("last_state_reset")
+            except Exception:
+                pass
+        pending_reimports = []
+        ready_reimports = []
+        for study_id, entry in sorted(current_state.items()):
+            status = entry.get("status")
+            if status == "changed":
+                pending_reimports.append(
+                    health_state_entry(study_id, entry, "first_seen")
+                )
+            elif status == "reimport-ready":
+                ready_reimports.append(
+                    health_state_entry(study_id, entry, "ready_since")
+                )
+        payload = {
+            "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "component": "sort-auto-label",
+            "fallback_studies": fallback_studies,
+            "blocked_studies": blocked_studies,
+            "reimport_pending": pending_reimports,
+            "reimport_ready": ready_reimports,
+            "last_state_reset": (
+                state_reset_events[-1] if state_reset_events else previous_reset
+            ),
+        }
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+        tmp_path.replace(health_path)
+
+    def study_snapshot(study):
+        series_rows = []
+        total_instances = 0
+        for series_id in study.get("Series", []):
+            series = get_json(f"/series/{series_id}")
+            tags = series.get("MainDicomTags", {})
+            instances = series.get("Instances", [])
+            total_instances += len(instances)
+            series_rows.append(
+                {
+                    "id": series_id,
+                    "number": str(tags.get("SeriesNumber", "")),
+                    "description": str(tags.get("SeriesDescription", "")),
+                    "modality": str(tags.get("Modality", "")),
+                    "instances": len(instances),
+                }
+            )
+        series_rows.sort(
+            key=lambda row: (
+                int(row["number"]) if row["number"].isdigit() else 999999,
+                row["description"],
+                row["id"],
+            )
+        )
+        return {
+            "series_count": len(series_rows),
+            "instance_count": total_instances,
+            "series": series_rows,
+        }
+
+    def same_snapshot(previous, snapshot):
+        return previous and previous.get("snapshot") == snapshot
+
+    def set_label(study_id, label):
+        response = session.put(
+            f"{orthanc_url}/studies/{study_id}/labels/{label}",
+            timeout=30,
+        )
+        response.raise_for_status()
+
+    def remove_label(study_id, label):
+        response = session.delete(
+            f"{orthanc_url}/studies/{study_id}/labels/{label}",
+            timeout=30,
+        )
+        response.raise_for_status()
+
+    state = load_state()
+    next_state = {}
+    now = time.time()
     labelled = 0
     inspected = 0
+    deferred = 0
+    reimport_baselined = 0
+    reimport_confirmed = 0
+    reimport_deferred = 0
+    reimport_labelled = 0
+    fallback_studies = []
+    blocked_studies = []
+
     for study_id in get_json("/studies"):
-        if labelled >= batch_size:
-            break
         inspected += 1
         labels = set(get_json(f"/studies/{study_id}/labels"))
-        if ready_label in labels or skip_label in labels:
+        previous = state.get(study_id)
+
+        # xnat-ingest marks a successfully staged Orthanc study with the skip
+        # label. Keep the exact series/instance-count snapshot that was staged
+        # so a later scanner resend to the same StudyInstanceUID is visible.
+        # Existing skip-labelled studies are only baselined on first sight;
+        # deploying this code must never re-import every historical study.
+        if skip_label in labels:
+            study = get_json(f"/studies/{study_id}")
+            snapshot = study_snapshot(study)
+            status = previous.get("status") if previous else None
+
+            if status == "reimport-ready":
+                # Seeing skip again proves that the sorter consumed the ready
+                # label. Commit the queued snapshot as the new uploaded
+                # baseline. If more DICOMs arrived in the meantime, begin a
+                # fresh quiet period for that newer snapshot.
+                if same_snapshot(previous, snapshot):
+                    next_state[study_id] = {
+                        "status": "uploaded",
+                        "snapshot": snapshot,
+                    }
+                    reimport_confirmed += 1
+                    log(
+                        "auto_reimport_confirmed",
+                        study=study_id,
+                        series=snapshot["series_count"],
+                        instances=snapshot["instance_count"],
+                    )
+                else:
+                    next_state[study_id] = {
+                        "status": "changed",
+                        "uploaded_snapshot": previous.get("snapshot"),
+                        "first_seen": now,
+                        "snapshot": snapshot,
+                    }
+                    reimport_deferred += 1
+                    log(
+                        "auto_reimport_deferred",
+                        study=study_id,
+                        stable_age_s=0,
+                        wait_period_s=wait_period,
+                        series=snapshot["series_count"],
+                        instances=snapshot["instance_count"],
+                        message="more DICOMs arrived after the previous re-import was queued",
+                    )
+                continue
+
+            if status == "uploaded" and same_snapshot(previous, snapshot):
+                next_state[study_id] = previous
+                continue
+
+            if status != "changed":
+                if status == "uploaded":
+                    previous = {
+                        "status": "changed",
+                        "uploaded_snapshot": previous.get("snapshot"),
+                        "first_seen": now,
+                        "snapshot": snapshot,
+                    }
+                    log(
+                        "auto_reimport_deferred",
+                        study=study_id,
+                        stable_age_s=0,
+                        wait_period_s=wait_period,
+                        series=snapshot["series_count"],
+                        instances=snapshot["instance_count"],
+                        message="Orthanc content changed after upload",
+                    )
+                else:
+                    next_state[study_id] = {
+                        "status": "uploaded",
+                        "snapshot": snapshot,
+                    }
+                    reimport_baselined += 1
+                    continue
+
+            first_seen = (
+                previous.get("first_seen", now)
+                if same_snapshot(previous, snapshot)
+                else now
+            )
+            age = now - first_seen
+            changed_state = {
+                "status": "changed",
+                "uploaded_snapshot": previous.get("uploaded_snapshot"),
+                "first_seen": first_seen,
+                "snapshot": snapshot,
+            }
+            if age < wait_period or labelled >= batch_size:
+                next_state[study_id] = changed_state
+                reimport_deferred += 1
+                continue
+
+            # A full quiet period has elapsed with a changed snapshot. Remove
+            # skip first so xnat-ingest no longer excludes the study, then add
+            # ready. The normal staging/upload path merges into the existing
+            # XNAT session and performs its path/checksum completeness checks.
+            remove_label(study_id, skip_label)
+            set_label(study_id, ready_label)
+            labelled += 1
+            reimport_labelled += 1
+            next_state[study_id] = {
+                "status": "reimport-ready",
+                "uploaded_snapshot": previous.get("uploaded_snapshot"),
+                "first_seen": first_seen,
+                "ready_since": now,
+                "snapshot": snapshot,
+            }
+            log(
+                "auto_reimport_labelled_ready",
+                study=study_id,
+                stable_age_s=int(age),
+                wait_period_s=wait_period,
+                series=snapshot["series_count"],
+                instances=snapshot["instance_count"],
+            )
+            continue
+
+        if ready_label in labels:
+            # Preserve the queued snapshot until xnat-ingest replaces ready
+            # with skip after staging. Manually-ready studies establish their
+            # baseline when that skip label is first observed.
+            if previous and previous.get("status") == "reimport-ready":
+                next_state[study_id] = previous
             continue
 
         study = get_json(f"/studies/{study_id}")
@@ -161,15 +436,40 @@ data:
 
         if not route_match:
             if require_route_match:
+                blocked_studies.append(
+                    {
+                        "study": study_id,
+                        "field": route_field,
+                        "value": route_value,
+                        "reason": "routing field does not match subject@group/project",
+                    }
+                )
                 continue
             target_project = fallback_project
             target_kind = "fallback"
+            fallback_studies.append(
+                {
+                    "study": study_id,
+                    "field": route_field,
+                    "value": route_value,
+                    "target_project": target_project,
+                }
+            )
         else:
             target_project = route_match.group("project")
             target_kind = "routed"
 
         if route_match and allowed_projects:
             if target_project not in allowed_projects:
+                blocked_studies.append(
+                    {
+                        "study": study_id,
+                        "field": route_field,
+                        "value": route_value,
+                        "project": target_project,
+                        "reason": "project is not in AIS_EDGE_AUTO_IMPORT_ALLOWED_PROJECTS",
+                    }
+                )
                 log(
                     "auto_label_skipped_project",
                     study=study_id,
@@ -178,11 +478,31 @@ data:
                 )
                 continue
 
-        response = session.put(
-            f"{orthanc_url}/studies/{study_id}/labels/{ready_label}",
-            timeout=30,
-        )
-        response.raise_for_status()
+        snapshot = study_snapshot(study)
+        first_seen = previous.get("first_seen", now) if same_snapshot(previous, snapshot) else now
+        age = now - first_seen
+        if age < wait_period:
+            deferred += 1
+            next_state[study_id] = {"first_seen": first_seen, "snapshot": snapshot}
+            log(
+                "auto_label_deferred",
+                study=study_id,
+                field=route_field,
+                value=route_value,
+                target_project=target_project,
+                target_kind=target_kind,
+                stable_age_s=int(age),
+                wait_period_s=wait_period,
+                series=snapshot["series_count"],
+                instances=snapshot["instance_count"],
+            )
+            continue
+
+        if labelled >= batch_size:
+            next_state[study_id] = {"first_seen": first_seen, "snapshot": snapshot}
+            continue
+
+        set_label(study_id, ready_label)
         labelled += 1
         log(
             "auto_labelled_ready",
@@ -192,9 +512,26 @@ data:
             label=ready_label,
             target_project=target_project,
             target_kind=target_kind,
+            stable_age_s=int(age),
+            wait_period_s=wait_period,
+            series=snapshot["series_count"],
+            instances=snapshot["instance_count"],
         )
 
-    log("auto_label_summary", inspected=inspected, labelled=labelled)
+    save_state(next_state)
+    save_health(fallback_studies, blocked_studies, next_state)
+    log(
+        "auto_label_summary",
+        inspected=inspected,
+        labelled=labelled,
+        deferred=deferred,
+        reimport_baselined=reimport_baselined,
+        reimport_confirmed=reimport_confirmed,
+        reimport_deferred=reimport_deferred,
+        reimport_labelled=reimport_labelled,
+        tracked=len(next_state),
+        wait_period_s=wait_period,
+    )
   route-staged-sessions.py: |
     import datetime
     import json
@@ -354,7 +691,10 @@ data:
     import sys
     import time
     import traceback
+    import urllib.parse
     from pathlib import Path
+
+    import requests
 
     enabled = os.environ.get("AIS_EDGE_SAMBA_UPLOAD_ENABLED", "").lower() in {
         "1",
@@ -368,6 +708,7 @@ data:
     source_root = Path(sys.argv[1])
     publish_dir = Path(sys.argv[2])
     archive_root = Path(sys.argv[3])
+    argv = sys.argv[4:]
     wait_period = int(
         os.environ.get(
             "AIS_EDGE_SAMBA_UPLOAD_WAIT_PERIOD",
@@ -378,7 +719,7 @@ data:
     scan_dir_name = os.environ.get("AIS_EDGE_SAMBA_UPLOAD_SCAN", "1.SambaUpload")
     resource_name = os.environ.get("AIS_EDGE_SAMBA_UPLOAD_RESOURCE", "FILES")
     modality = os.environ.get("AIS_EDGE_SAMBA_UPLOAD_MODALITY", "MR")
-    allowed_projects = {
+    static_allowed_projects = {
         value.strip()
         for value in os.environ.get(
             "AIS_EDGE_SAMBA_UPLOAD_ALLOWED_PROJECTS",
@@ -389,7 +730,11 @@ data:
 
     state_dir = publish_dir / "__metadata__"
     state_path = state_dir / "samba-upload-state.json"
+    dicom_projects_path = state_dir / "samba-dicom-projects.json"
+    health_path = state_dir / "edge-ingest-samba-health.json"
     build_root = publish_dir / "__samba_build__"
+    route_field = os.environ.get("AIS_EDGE_PATIENTID_ROUTING_FIELD", "PatientID")
+    route_re = re.compile(r"^(?P<subject>[^@/]+)@(?P<group>[^/]+)/(?P<project>[^/]+)$")
     xnat_id_re = re.compile(r"[^a-zA-Z0-9_]+")
 
     def xnat_id(value, fallback="UNKNOWN"):
@@ -407,6 +752,97 @@ data:
         payload.update(fields)
         print(json.dumps(payload), flush=True)
 
+    def option(name, default=None):
+        for index, value in enumerate(argv):
+            if value == name and index + 1 < len(argv):
+                return argv[index + 1]
+        return default
+
+    def load_dicom_projects():
+        if not dicom_projects_path.exists():
+            return set()
+        try:
+            payload = json.loads(dicom_projects_path.read_text())
+            values = payload.get("projects", []) if isinstance(payload, dict) else payload
+            return {str(value) for value in values if str(value)}
+        except Exception as exc:
+            log("samba_dicom_projects_cache_reset", message=f"failed to read cache: {exc}")
+            return set()
+
+    def save_dicom_projects(projects):
+        state_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = dicom_projects_path.with_suffix(".tmp")
+        payload = {
+            "projects": sorted(projects),
+            "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+        tmp_path.replace(dicom_projects_path)
+
+    def discover_dicom_projects():
+        projects = load_dicom_projects()
+        orthanc_url = option("--orthanc-url")
+        if not orthanc_url:
+            return projects
+
+        session = requests.Session()
+        parsed = urllib.parse.urlsplit(orthanc_url)
+        if parsed.username or parsed.password:
+            session.auth = (
+                urllib.parse.unquote(parsed.username or ""),
+                urllib.parse.unquote(parsed.password or ""),
+            )
+            netloc = parsed.hostname or ""
+            if parsed.port:
+                netloc = f"{netloc}:{parsed.port}"
+            orthanc_url = urllib.parse.urlunsplit(
+                (parsed.scheme, netloc, parsed.path.rstrip("/"), "", "")
+            )
+        else:
+            orthanc_url = orthanc_url.rstrip("/")
+
+        try:
+            response = session.get(f"{orthanc_url}/studies?expand", timeout=30)
+            response.raise_for_status()
+            studies = response.json()
+            discovered = set()
+            for study in studies:
+                if not study.get("Series"):
+                    continue
+                tags = {
+                    **study.get("MainDicomTags", {}),
+                    **study.get("PatientMainDicomTags", {}),
+                }
+                match = route_re.match(str(tags.get(route_field) or "").strip())
+                if not match:
+                    continue
+                raw_project = match.group("project")
+                discovered.update({raw_project, xnat_id(raw_project)})
+
+            new_projects = sorted(discovered - projects)
+            projects.update(discovered)
+            save_dicom_projects(projects)
+            if new_projects:
+                log(
+                    "samba_dicom_projects_admitted",
+                    projects=new_projects,
+                    admitted_project_count=len(projects),
+                    orthanc_study_count=len(studies),
+                )
+        except Exception as exc:
+            log(
+                "samba_dicom_projects_refresh_failed",
+                cached_project_count=len(projects),
+                message=str(exc),
+            )
+        finally:
+            session.close()
+
+        return projects
+
+    dicom_projects = discover_dicom_projects()
+    allowed_projects = static_allowed_projects | dicom_projects
+
     def load_state():
         if not state_path.exists():
             return {}
@@ -421,6 +857,18 @@ data:
         tmp_path = state_path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True))
         tmp_path.replace(state_path)
+
+    def save_health(blocked_uploads, failed_uploads):
+        state_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = health_path.with_suffix(".tmp")
+        payload = {
+            "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "component": "samba-upload-stager",
+            "blocked_uploads": blocked_uploads,
+            "failed_uploads": failed_uploads,
+        }
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+        tmp_path.replace(health_path)
 
     def file_snapshot(subject_dir):
         total_bytes = 0
@@ -540,13 +988,20 @@ data:
         project = xnat_id(raw_project)
         subject = xnat_id(raw_subject)
 
-        if allowed_projects and raw_project not in allowed_projects and project not in allowed_projects:
+        if (
+            static_allowed_projects
+            and raw_project not in allowed_projects
+            and project not in allowed_projects
+        ):
             log(
                 "samba_project_skipped",
                 group=group,
                 project=raw_project,
                 subject=raw_subject,
-                message="project is not in AIS_EDGE_SAMBA_UPLOAD_ALLOWED_PROJECTS",
+                message=(
+                    "project is neither in AIS_EDGE_SAMBA_UPLOAD_ALLOWED_PROJECTS "
+                    "nor associated with routed DICOMs in Orthanc"
+                ),
             )
             return False, "skipped"
 
@@ -613,6 +1068,8 @@ data:
         staged = 0
         pending = 0
         skipped = 0
+        blocked_uploads = []
+        failed_uploads = []
 
         for group_dir, project_dir, subject_dir in iter_subject_dirs() or []:
             snap = file_snapshot(subject_dir)
@@ -639,6 +1096,17 @@ data:
             except Exception as exc:
                 skipped += 1
                 next_state[key] = {**snap, "first_seen": first_seen}
+                failed_uploads.append(
+                    {
+                        "group": group_dir.name,
+                        "project": project_dir.name,
+                        "subject": subject_dir.name,
+                        "files": snap["files"],
+                        "bytes": snap["bytes"],
+                        "age_s": int(age),
+                        "message": str(exc),
+                    }
+                )
                 log(
                     "samba_stage_failed",
                     source=str(subject_dir),
@@ -654,8 +1122,24 @@ data:
                 next_state[key] = {**snap, "first_seen": first_seen}
             else:
                 skipped += 1
+                next_state[key] = {**snap, "first_seen": first_seen}
+                blocked_uploads.append(
+                    {
+                        "group": group_dir.name,
+                        "project": project_dir.name,
+                        "subject": subject_dir.name,
+                        "files": snap["files"],
+                        "bytes": snap["bytes"],
+                        "age_s": int(age),
+                        "reason": (
+                            "project is neither statically allowed nor associated "
+                            "with routed DICOMs in Orthanc"
+                        ),
+                    }
+                )
 
         save_state(next_state)
+        save_health(blocked_uploads, failed_uploads)
         if scanned or staged or pending or skipped:
             log(
                 "samba_stage_summary",
@@ -693,12 +1177,18 @@ metadata:
     component: sort
 spec:
   replicas: 1
+  # A sorter rollout must never overlap old/new pods: both share the Orthanc
+  # staging hostPath, labels, and re-import state file.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: xnat-ingest
       component: sort
   template:
     metadata:
+      annotations:
+        ais-edge/auto-label-stability: "study-snapshot-reimport-monitor-v3"
       labels:
         app: xnat-ingest
         component: sort
@@ -754,6 +1244,8 @@ spec:
               value: "{{EDGE_AUTO_IMPORT_REQUIRE_ROUTING_MATCH}}"
             - name: AIS_EDGE_AUTO_IMPORT_BATCH_SIZE
               value: "{{EDGE_AUTO_IMPORT_BATCH_SIZE}}"
+            - name: AIS_EDGE_AUTO_IMPORT_WAIT_PERIOD
+              value: "{{EDGE_AUTO_IMPORT_WAIT_PERIOD}}"
             - name: AIS_EDGE_AUTO_IMPORT_ALLOWED_PROJECTS
               value: "{{EDGE_AUTO_IMPORT_ALLOWED_PROJECTS}}"
             - name: AIS_EDGE_SAMBA_UPLOAD_ENABLED
@@ -844,7 +1336,9 @@ spec:
       {{/ONPREM_ONLY}}
       containers:
         - name: uploader
-          image: minio/mc:latest
+          # Keep restarts independent of registry availability when cached.
+          image: docker.io/minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
+          imagePullPolicy: IfNotPresent
           env:
             - name: S3_ENDPOINT
               value: "https://{{SEAWEEDFS_HOSTNAME}}"
@@ -927,7 +1421,28 @@ spec:
               : "${MC_MIRROR_MAX_WORKERS:=2}"
               : "${MC_MIRROR_LIMIT_UPLOAD:=80MiB}"
 
+              # Publish edge-side health in its own loop. A single raw upload
+              # can keep mc mirror busy for many minutes, but health must keep
+              # flowing while that transfer is active.
+              publish_health_loop() {
+                while true; do
+                  for health_file in /data/staging/__metadata__/edge-ingest-*-health.json; do
+                    [ -f "$health_file" ] || continue
+                    health_name=${health_file##*/}
+                    if ! mc cp "$health_file" \
+                        "edge/${S3_BUCKET}/health/${EDGE_NAME}/${health_name}" >/dev/null; then
+                      jlog health_publish_failed "" "failed to publish ${health_name}"
+                    fi
+                  done
+                  sleep 30
+                done
+              }
+              publish_health_loop &
+
               while true; do
+                # The central platform monitor reads the health objects, so
+                # blocked raw folders and fallback DICOM routing cannot be
+                # silent even where the optional Loki stack is not installed.
                 for session_dir in /data/staging/*/; do
                   session_name=$(basename "$session_dir")
 
@@ -979,7 +1494,6 @@ spec:
 
                   start_ts=$(date +%s)
                   incoming_target="edge/${S3_BUCKET}/incoming/${EDGE_NAME}/${session_name}/"
-                  staged_target="edge/${S3_BUCKET}/staged/${session_name}/"
 
                   # Defence-in-depth: re-verify the alias is still good
                   # immediately before the mirror. If the S3 endpoint went
@@ -996,23 +1510,23 @@ spec:
                   #
                   # Upload to an incoming prefix first. The management-side
                   # xnat-ingest-upload pod watches only staged/, so it cannot
-                  # import a half-mirrored session. Once the incoming mirror
-                  # succeeds, publish to staged/ in a second remote-side pass.
+                  # import a half-mirrored session. Once the mirror succeeds,
+                  # publish a .upload_complete marker object; the central
+                  # wrapper promotes incoming/ -> staged/ with a SeaweedFS
+                  # filer metadata-only move (no second byte copy through the
+                  # central disk) and sweeps the marker out of staged/.
                   if mc --json mirror --overwrite --remove \
                       --max-workers "${MC_MIRROR_MAX_WORKERS}" \
                       --limit-upload "${MC_MIRROR_LIMIT_UPLOAD}" \
                       "$session_dir" "$incoming_target"; then
-                    if mc --json mirror --overwrite --remove \
-                        --max-workers "${MC_MIRROR_MAX_WORKERS}" \
-                        "$incoming_target" "$staged_target"; then
-                      mc rm --recursive --force "$incoming_target" >/dev/null 2>&1 || true
+                    if printf 'complete' | mc pipe "${incoming_target}.upload_complete"; then
                       duration=$(( $(date +%s) - start_ts ))
                       jlog upload_completed "$session_name" "" \
                         ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
                       rm -rf "$session_dir"
                     else
                       duration=$(( $(date +%s) - start_ts ))
-                      jlog upload_failed "$session_name" "publish from incoming to staged failed; preserving staged data for next retry" \
+                      jlog upload_failed "$session_name" "completion marker publish failed; preserving staged data for next retry" \
                         ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
                     fi
                   else

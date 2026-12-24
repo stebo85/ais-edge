@@ -1,0 +1,44 @@
+{
+  "checked_at": "2026-11-10T22:57:34.448239+00:00",
+  "upstream": "https://github.com/akshitbeniwal/xnat-ingest",
+  "source_commit": "9a5cd81b6049f83936ea4b2063cf7917b4b90e89",
+  "release_tag": "v0.16.2.post1",
+  "image": "ghcr.io/akshitbeniwal/xnat-ingest@sha256:f5df17d3b05774fbad5c319adfe726a4e3b9333512fa495bb9fbfa6d68e5058c",
+  "installed_version": "0.16.3.dev49+ais.20261021.r13.g3182cc6",
+  "installed_remotes_sha256": "81a009b98175db5cad9a7c10d62ebc1745006357b9e43e6cd95394bbc4bbbe80",
+  "dependency_check": "pip check passed",
+  "upstream_regressions": {
+    "passed": 193,
+    "network": "disabled in unit-test container"
+  },
+  "live_dicom_canary": {
+    "cases_passed": 7,
+    "checks": [
+      "datatype",
+      "resource label",
+      "full download SHA-256",
+      "repeat import"
+    ],
+    "private_project_removed": true
+  },
+  "live_resource_canary": {
+    "checksum_digests_available": false,
+    "missing_file_resume": "passed: selected only the missing file",
+    "nested_paths_downloads": "passed: duplicate basenames and spaces preserved",
+    "repeat_import": "passed: completed resource skipped",
+    "truncated_file_decision": "incorrectly skipped as complete",
+    "truncated_file_detected": false,
+    "private_project_removed": true
+  },
+  "production_upgrade": "BLOCKED: name-only completion accepts truncated files when XNAT checksums are disabled",
+  "production_state": "unchanged; running verified v5 image and existing size-protection startup patch",
+  "required_migration_changes": [
+    "Use a separately pinned management-uploader image; leave edge sorter on v5",
+    "Remove obsolete Python 3.12 paths and source-rewriting startup patches",
+    "Retain filer metadata rename, quiet-window, archive-verification and UID-backfill behavior",
+    "Add native size-aware completion checks when digests are unavailable, including fast-skip and post-upload paths",
+    "Re-run truncated-file reproducer and validate a full S3-to-XNAT ingest before rollout"
+  ],
+  "publishing_access": "Not needed for this upstream release; image is publicly available",
+  "final_health_check": "XNAT ready, uploader available, uploader spec unchanged, credential files removed"
+}
