@@ -1350,6 +1350,11 @@ spec:
               value: "{{S3_UPLOAD_MAX_WORKERS}}"
             - name: MC_MIRROR_LIMIT_UPLOAD
               value: "{{S3_UPLOAD_LIMIT_UPLOAD}}"
+            # SeaweedFS 4.00 rejects CompleteMultipartUpload (InvalidPart) above
+            # ~1000 parts. mc's 16MiB default therefore fails for files >~16 GB;
+            # 128MiB allows ~125 GiB per file.
+            - name: MC_UPLOAD_MULTIPART_SIZE
+              value: "128MiB"
             - name: S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -1421,6 +1426,35 @@ spec:
               : "${MC_MIRROR_MAX_WORKERS:=2}"
               : "${MC_MIRROR_LIMIT_UPLOAD:=80MiB}"
 
+              # Every failed attempt at a large file can leave its uploaded
+              # parts on the central disk. Retrying each 30s cycle filled that
+              # disk on 2026-12-24, so wait 5m, 30m, 2h, then 6h between
+              # attempts. State is per pod: restart the pod to retry now.
+              BACKOFF_DIR=/tmp/upload-backoff
+              mkdir -p "$BACKOFF_DIR"
+
+              backoff_read() {
+                fails=0
+                next_try=0
+                if [ -f "${BACKOFF_DIR}/$1" ]; then
+                  read -r fails next_try < "${BACKOFF_DIR}/$1" || true
+                fi
+              }
+
+              backoff_after_failure() {
+                backoff_read "$1"
+                fails=$((fails + 1))
+                case "$fails" in
+                  1) delay=300 ;;
+                  2) delay=1800 ;;
+                  3) delay=7200 ;;
+                  *) delay=21600 ;;
+                esac
+                echo "$fails $(( $(date +%s) + delay ))" > "${BACKOFF_DIR}/$1"
+                jlog upload_backoff "$1" "attempt ${fails} failed; next attempt in ${delay}s" \
+                  ",\"failures\":${fails},\"retry_in_s\":${delay}"
+              }
+
               # Publish edge-side health in its own loop. A single raw upload
               # can keep mc mirror busy for many minutes, but health must keep
               # flowing while that transfer is active.
@@ -1450,6 +1484,9 @@ spec:
                   case "$session_name" in
                     __build__|__invalid__|__metadata__|__samba_build__|"*") continue ;;
                   esac
+
+                  backoff_read "$session_name"
+                  [ "$(date +%s)" -lt "$next_try" ] && continue
 
                   # The minio/mc image is distroless — only `mc`, busybox shell,
                   # and a small set of coreutils. `awk` and `find` are NOT
@@ -1524,15 +1561,18 @@ spec:
                       jlog upload_completed "$session_name" "" \
                         ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
                       rm -rf "$session_dir"
+                      rm -f "${BACKOFF_DIR}/${session_name}"
                     else
                       duration=$(( $(date +%s) - start_ts ))
                       jlog upload_failed "$session_name" "completion marker publish failed; preserving staged data for next retry" \
                         ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
+                      backoff_after_failure "$session_name"
                     fi
                   else
                     duration=$(( $(date +%s) - start_ts ))
-                    jlog upload_failed "$session_name" "mc mirror non-zero exit; will retry next cycle" \
+                    jlog upload_failed "$session_name" "mc mirror non-zero exit; will retry after backoff" \
                       ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
+                    backoff_after_failure "$session_name"
                   fi
                 done
 

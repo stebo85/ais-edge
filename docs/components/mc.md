@@ -100,6 +100,17 @@ KUBECONFIG=kubeconfig-edge-dev kubectl exec -n xnat-ingest \
   deploy/s3-uploader -- mc admin info edge
 ```
 
+## Large files and failed uploads
+
+- SeaweedFS 4.00 rejects a multipart upload with more than about 1,000 parts
+  (`InvalidPart`). `MC_UPLOAD_MULTIPART_SIZE=128MiB` allows files up to about
+  125 GiB; mc's default of 16 MiB stopped at about 16 GB.
+- After a failed session upload the uploader waits 5 min, 30 min, 2 h, then 6 h
+  between attempts, and logs `upload_backoff`. Other sessions carry on. The
+  waits are kept in the pod, so restarting `s3-uploader` retries immediately.
+- Parts left by failed uploads are removed centrally once idle for 3 hours
+  (`ingest-uploaded-retention` CronJob in ais-devstack).
+
 ## Benefits
 
 - **Vendor-neutral** — same client works against AWS S3 if we ever
