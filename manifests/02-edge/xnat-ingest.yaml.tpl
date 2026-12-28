@@ -1290,13 +1290,15 @@ spec:
             name: xnat-ingest-sort-wrapper
 ---
 # S3 uploader: watches /data/staging for completed sessions, mirrors them
-# to SeaweedFS via the S3 API using `mc mirror`. mc handles multipart upload,
-# parallel chunks, checksums, and retry — same protocol as MinIO, AWS S3.
+# to SeaweedFS via the S3 API using `rclone sync`. rclone handles multipart
+# upload, parallel chunks and checksums. It replaced the MinIO client (mc),
+# whose project was archived and whose images were withdrawn in 2026.
 #
 # Phase 2:
 #   - S3_ENDPOINT switched to https://{{SEAWEEDFS_HOSTNAME}} (port 443)
-#   - The CA bundle Secret "ca-bundle" is mounted at /root/.mc/certs/CAs/
-#     so mc trusts the seaweedfs-tls cert (issued by ais-edge-ca-issuer)
+#   - The CA bundle Secret "ca-bundle" is mounted at /etc/ais-edge-ca and
+#     added to SSL_CERT_DIR, so rclone trusts the seaweedfs-tls cert (issued
+#     by ais-edge-ca-issuer) as well as the public roots
 #   - hostAliases resolves the SNI hostname to MGMT_NODE_IP
 apiVersion: apps/v1
 kind: Deployment
@@ -1337,7 +1339,7 @@ spec:
       containers:
         - name: uploader
           # Keep restarts independent of registry availability when cached.
-          image: docker.io/minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
+          image: docker.io/rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
           imagePullPolicy: IfNotPresent
           env:
             - name: S3_ENDPOINT
@@ -1346,25 +1348,45 @@ spec:
               value: "{{S3_BUCKET}}"
             - name: EDGE_NAME
               value: "{{CLUSTER_NAME}}"
-            - name: MC_MIRROR_MAX_WORKERS
+            - name: S3_UPLOAD_MAX_WORKERS
               value: "{{S3_UPLOAD_MAX_WORKERS}}"
-            - name: MC_MIRROR_LIMIT_UPLOAD
+            - name: S3_UPLOAD_LIMIT_UPLOAD
               value: "{{S3_UPLOAD_LIMIT_UPLOAD}}"
-            # SeaweedFS 4.00 rejects CompleteMultipartUpload (InvalidPart) above
-            # ~1000 parts. mc's 16MiB default therefore fails for files >~16 GB;
-            # 128MiB allows ~125 GiB per file.
-            - name: MC_UPLOAD_MULTIPART_SIZE
-              value: "128MiB"
-            - name: S3_ACCESS_KEY
+            # The rclone remote "edge" is defined entirely by environment.
+            - name: RCLONE_CONFIG
+              value: "/dev/null"
+            - name: RCLONE_CONFIG_EDGE_TYPE
+              value: "s3"
+            - name: RCLONE_CONFIG_EDGE_PROVIDER
+              value: "SeaweedFS"
+            - name: RCLONE_CONFIG_EDGE_ENDPOINT
+              value: "https://{{SEAWEEDFS_HOSTNAME}}"
+            - name: RCLONE_CONFIG_EDGE_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
                   name: s3-edge-credentials
                   key: access-key
-            - name: S3_SECRET_KEY
+            - name: RCLONE_CONFIG_EDGE_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
                   name: s3-edge-credentials
                   key: secret-key
+            # The edge key may not create buckets.
+            - name: RCLONE_S3_NO_CHECK_BUCKET
+              value: "true"
+            # SeaweedFS 4.00 rejects CompleteMultipartUpload (InvalidPart) above
+            # ~1000 parts. rclone enlarges the parts of big files to stay under
+            # this count, so there is no fixed file size limit.
+            - name: RCLONE_S3_MAX_UPLOAD_PARTS
+              value: "900"
+            - name: RCLONE_S3_CHUNK_SIZE
+              value: "16Mi"
+            # The nginx ingress throttles HTTP/2 uploads over a real network:
+            # 15 MiB/s from rsl60, against about 70 MiB/s with HTTP/1.1.
+            - name: RCLONE_DISABLE_HTTP2
+              value: "true"
+            - name: SSL_CERT_DIR
+              value: "/etc/ssl/certs:/etc/ais-edge-ca"
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -1379,52 +1401,30 @@ spec:
 
               jlog startup "" "s3-uploader starting endpoint=${S3_ENDPOINT} bucket=${S3_BUCKET}"
 
-              # mc speaks vanilla S3 — works against MinIO, SeaweedFS, AWS S3, etc.
-              #
-              # CRITICAL: configure_alias must succeed AND the alias must
-              # actually round-trip to the S3 endpoint. If either fails we
-              # exit non-zero so Kubernetes restarts the pod — never enter
-              # the upload loop with a broken alias.
-              #
-              # Why: mc treats unaliased prefixes as LOCAL paths (an
-              # undocumented usability footgun). Without this guard, an
-              # `mc mirror /staging/SESSION/ edge/${S3_BUCKET}/...` with a
-              # missing `edge` alias silently copies into the local
-              # directory `./edge/${S3_BUCKET}/...`, reports exit 0, the
-              # script logs upload_completed, and `rm -rf $session_dir`
-              # then DELETES the staged data — all without anything
-              # reaching S3. Found the hard way on a cloud install where
-              # /etc/hosts staleness blocked the LB at startup.
-              # Retry alias setup a few times — DNS / pod startup races
-              # are not the same thing as a misconfigured pipeline, and
-              # crashlooping for 30s of DNS warm-up wastes runway. Persist
-              # mc's actual error to stderr so a real failure shows up in
-              # logs instead of being hidden behind `>/dev/null 2>&1`.
-              configure_alias() {
-                local err
-                err=$(mc alias set edge "${S3_ENDPOINT}" \
-                                        "${S3_ACCESS_KEY}" \
-                                        "${S3_SECRET_KEY}" 2>&1) \
-                  || { echo "mc alias set: $err" >&2; return 1; }
-                err=$(mc ls "edge/${S3_BUCKET}/" 2>&1) \
-                  || { echo "mc ls edge/${S3_BUCKET}/: $err" >&2; return 1; }
+              # The endpoint must answer before the loop starts. If it never does,
+              # exit non-zero so Kubernetes restarts the pod. Retry a few times
+              # first: DNS and pod startup races are not misconfiguration. Errors
+              # go to stderr so a real failure shows up in the logs.
+              # (The alias_* event names predate rclone; alerts match on them.)
+              probe_remote() {
+                rclone lsf "edge:${S3_BUCKET}/" --retries 1 --low-level-retries 1 >/dev/null
               }
 
               attempt=0
-              until configure_alias; do
+              until probe_remote; do
                 attempt=$((attempt+1))
                 if [ "$attempt" -ge 12 ]; then
-                  jlog alias_failed "" "mc alias set / probe failed after 12 attempts (60s) — refusing to start upload loop"
+                  jlog alias_failed "" "S3 endpoint probe failed after 12 attempts (60s) — refusing to start upload loop"
                   sleep 15
                   exit 1
                 fi
                 jlog alias_retrying "" "attempt $attempt/12 — DNS/endpoint not ready, retrying in 5s"
                 sleep 5
               done
-              jlog alias_configured "" "mc alias set edge + bucket probe OK"
+              jlog alias_configured "" "S3 endpoint and bucket probe OK"
 
-              : "${MC_MIRROR_MAX_WORKERS:=2}"
-              : "${MC_MIRROR_LIMIT_UPLOAD:=80MiB}"
+              : "${S3_UPLOAD_MAX_WORKERS:=2}"
+              : "${S3_UPLOAD_LIMIT_UPLOAD:=80MiB}"
 
               # Every failed attempt at a large file can leave its uploaded
               # parts on the central disk. Retrying each 30s cycle filled that
@@ -1456,15 +1456,15 @@ spec:
               }
 
               # Publish edge-side health in its own loop. A single raw upload
-              # can keep mc mirror busy for many minutes, but health must keep
+              # can keep rclone busy for many minutes, but health must keep
               # flowing while that transfer is active.
               publish_health_loop() {
                 while true; do
                   for health_file in /data/staging/__metadata__/edge-ingest-*-health.json; do
                     [ -f "$health_file" ] || continue
                     health_name=${health_file##*/}
-                    if ! mc cp "$health_file" \
-                        "edge/${S3_BUCKET}/health/${EDGE_NAME}/${health_name}" >/dev/null; then
+                    if ! rclone copyto --ignore-times "$health_file" \
+                        "edge:${S3_BUCKET}/health/${EDGE_NAME}/${health_name}"; then
                       jlog health_publish_failed "" "failed to publish ${health_name}"
                     fi
                   done
@@ -1488,18 +1488,7 @@ spec:
                   backoff_read "$session_name"
                   [ "$(date +%s)" -lt "$next_try" ] && continue
 
-                  # The minio/mc image is distroless — only `mc`, busybox shell,
-                  # and a small set of coreutils. `awk` and `find` are NOT
-                  # included, so the previous `awk '{print $1}'` and `find ...`
-                  # both errored with "not found" and the structured event
-                  # carried bytes:0/files:0 even on successful uploads.
-                  # These shell-builtin equivalents work in the bare busybox sh:
-                  #   * du -sb prints "<bytes><tab><path>" — strip the tail with
-                  #     parameter expansion to keep just the number.
-                  #   * file count is total `du -a` lines (files+dirs) minus
-                  #     `du` lines (dirs only); both `du` and `wc -l` are
-                  #     present in the image since the original `find | wc -l`
-                  #     pipeline was failing on `find`, not `wc`.
+                  # du -sb prints "<bytes><tab><path>"; keep just the number.
                   bytes_raw=$(du -sb "$session_dir" 2>/dev/null)
                   bytes=${bytes_raw%%[[:space:]]*}
                   bytes=${bytes:-0}
@@ -1511,52 +1500,42 @@ spec:
                   # pick the right one — "DICOMs received" should query
                   # dicoms; "S3 objects written" should query files.
                   #
-                  # The minio/mc image is distroless: only `mc`, bash, and
-                  # coreutils (du, wc, cut, etc.). awk/find/grep/sed are NOT
-                  # present, so the DICOM-extension filter is implemented as
-                  # a POSIX shell `case` pattern fed by a while-read pipe
-                  # rather than `grep`.
-                  total_lines=$(du -a "$session_dir" 2>/dev/null | wc -l)
-                  dir_lines=$(du "$session_dir" 2>/dev/null | wc -l)
-                  files=$((total_lines - dir_lines))
-                  [ "$files" -lt 0 ] && files=0
-                  dicoms=$(du -a "$session_dir" 2>/dev/null \
-                    | while IFS= read -r line; do
-                        case "$line" in
-                          *.dcm|*.DCM) echo 1 ;;
-                        esac
-                      done | wc -l)
-                  dicoms=${dicoms:-0}
+                  files=$(find "$session_dir" ! -type d | wc -l)
+                  dicoms=$(find "$session_dir" ! -type d \( -name '*.dcm' -o -name '*.DCM' \) | wc -l)
                   jlog upload_started "$session_name" "" ",\"bytes\":${bytes},\"files\":${files},\"dicoms\":${dicoms}"
 
                   start_ts=$(date +%s)
-                  incoming_target="edge/${S3_BUCKET}/incoming/${EDGE_NAME}/${session_name}/"
+                  incoming_target="edge:${S3_BUCKET}/incoming/${EDGE_NAME}/${session_name}/"
 
-                  # Defence-in-depth: re-verify the alias is still good
-                  # immediately before the mirror. If the S3 endpoint went
+                  # Re-check the endpoint immediately before the upload. If the S3 endpoint went
                   # away mid-loop, this skips the upload (and the rm) so
                   # the staged data is preserved for the next retry.
-                  if ! mc ls "edge/${S3_BUCKET}/" >/dev/null 2>&1; then
-                    jlog upload_skipped "$session_name" "S3 alias probe failed — preserving staged data for next retry" ""
+                  if ! probe_remote; then
+                    jlog upload_skipped "$session_name" "S3 endpoint probe failed — preserving staged data for next retry" ""
                     continue
                   fi
 
-                  # mc mirror: rsync-for-S3. Multipart, parallel, resumable.
-                  # --json makes mc itself emit one JSON line per object
-                  # transferred, indexed by Vector alongside our own events.
+                  # rclone sync: rsync-for-S3. Files already uploaded are skipped
+                  # on a retry; a partly uploaded file starts again.
+                  # --use-json-log emits one JSON line per object transferred,
+                  # indexed by Vector alongside our own events.
+                  # --copy-links: by default rclone skips symlinks and still
+                  # exits 0, and the staged copy would then be deleted.
+                  # --retries 1: the backoff above decides when to try again.
                   #
                   # Upload to an incoming prefix first. The management-side
                   # xnat-ingest-upload pod watches only staged/, so it cannot
-                  # import a half-mirrored session. Once the mirror succeeds,
+                  # import a half-uploaded session. Once the sync succeeds,
                   # publish a .upload_complete marker object; the central
                   # wrapper promotes incoming/ -> staged/ with a SeaweedFS
                   # filer metadata-only move (no second byte copy through the
                   # central disk) and sweeps the marker out of staged/.
-                  if mc --json mirror --overwrite --remove \
-                      --max-workers "${MC_MIRROR_MAX_WORKERS}" \
-                      --limit-upload "${MC_MIRROR_LIMIT_UPLOAD}" \
+                  if rclone sync --copy-links --retries 1 \
+                      --use-json-log --log-level INFO --stats 5m \
+                      --transfers "${S3_UPLOAD_MAX_WORKERS}" \
+                      --bwlimit "${S3_UPLOAD_LIMIT_UPLOAD}" \
                       "$session_dir" "$incoming_target"; then
-                    if printf 'complete' | mc pipe "${incoming_target}.upload_complete"; then
+                    if printf 'complete' | rclone rcat "${incoming_target}.upload_complete"; then
                       duration=$(( $(date +%s) - start_ts ))
                       jlog upload_completed "$session_name" "" \
                         ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
@@ -1570,7 +1549,7 @@ spec:
                     fi
                   else
                     duration=$(( $(date +%s) - start_ts ))
-                    jlog upload_failed "$session_name" "mc mirror non-zero exit; will retry after backoff" \
+                    jlog upload_failed "$session_name" "rclone sync non-zero exit; will retry after backoff" \
                       ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
                     backoff_after_failure "$session_name"
                   fi
@@ -1581,9 +1560,9 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            # mc reads PEM files in /root/.mc/certs/CAs/ as additional trust roots
+            # Listed in SSL_CERT_DIR as additional trust roots
             - name: ca-bundle
-              mountPath: /root/.mc/certs/CAs
+              mountPath: /etc/ais-edge-ca
               readOnly: true
       volumes:
         - name: data

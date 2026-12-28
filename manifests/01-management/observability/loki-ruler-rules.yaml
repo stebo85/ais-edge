@@ -91,7 +91,7 @@ data:
               source: loki-ruler
             annotations:
               summary: "Session {{ $labels.session }} on {{ $labels.cluster }} has been uploading for 15+ minutes"
-              description: "mc mirror started but did not complete within the expected window. Could be a slow network, large session, or stuck retry."
+              description: "rclone sync started but did not complete within the expected window. Could be a slow network, large session, or stuck retry."
 
           - alert: XNATBacklogGrowing
             # Sessions arriving in S3 faster than they're consumed by
@@ -205,7 +205,7 @@ data:
                 the last 10 minutes. Inspect the Orthanc pod logs.
 
           - alert: S3UploaderRestartedRecently
-            # The s3-uploader exits non-zero (and crashloops) when its mc
+            # The s3-uploader exits non-zero (and crashloops) when its S3
             # alias setup fails — the fix we committed today. A restart
             # within 5m means SeaweedFS was unreachable at pod start, or
             # the edge-writer S3 key is wrong. Often transient at install
@@ -222,7 +222,7 @@ data:
             annotations:
               summary: "s3-uploader on {{ $labels.cluster }} could not establish its S3 alias"
               description: |
-                The s3-uploader pre-flight probe (mc alias + bucket round-
+                The s3-uploader pre-flight probe (S3 endpoint + bucket round-
                 trip) failed in the last 5 minutes. Check the SeaweedFS
                 Ingress is reachable, the edge-writer key matches the IAM
                 JSON in scripts/03, and the ca-bundle Secret contains the

@@ -41,7 +41,7 @@ pulls from SeaweedFS and pushes to XNAT.
 | Pod | Cluster | Namespace | Image |
 |---|---|---|---|
 | `xnat-ingest-sort` | edge | `xnat-ingest` | `docker.io/library/xnat-ingest:logging-v1` |
-| `s3-uploader` | edge | `xnat-ingest` | `minio/mc:latest` (NOT xnat-ingest) |
+| `s3-uploader` | edge | `xnat-ingest` | `rclone/rclone` (NOT xnat-ingest) |
 | `xnat-ingest-upload` | mgmt | `xnat-upload` | `docker.io/library/xnat-ingest:logging-v1` |
 
 The `:logging-v1` tag is our **local fork** with one minimal patch
@@ -86,7 +86,7 @@ shape is fixed and is what every Grafana panel + Loki ruler alert reads:
   "bytes":       538740,               // total session size on disk (du -sb)
   "files":       2,                    // count of staged files: DICOMs + manifest + any other per-session metadata
   "dicoms":      1,                    // subset of `files` matching *.dcm / *.DCM
-  "duration_s":  0                     // mc-mirror wall time, present on upload_completed and upload_failed
+  "duration_s":  0                     // rclone sync wall time, present on upload_completed and upload_failed
 }
 ```
 
@@ -94,9 +94,7 @@ The `dicoms` vs `files` split exists because xnat-ingest sort
 auto-generates a `MANIFEST.json` per session and the s3-uploader writes
 it to S3 alongside the DICOMs. Dashboards / alerts that want a true
 DICOM count must read `dicoms`; ones that want "S3 PUT count" or
-"objects written" use `files`. Both fields are computed in busybox-only
-bash (no `awk`/`find`/`grep`/`sed` in the minio/mc image): see the
-inline comments in the manifest for the `du -a | case`-pattern trick.
+"objects written" use `files`.
 
 ## Operations
 

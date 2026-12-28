@@ -26,7 +26,7 @@ bash script in `manifests/02-edge/xnat-ingest.yaml.tpl`:
   "bytes":       538740,               // total session size on disk via `du -sb`
   "files":       2,                    // count of files staged: DICOMs + manifest + any other metadata
   "dicoms":      1,                    // subset of `files` matching *.dcm / *.DCM
-  "duration_s":  0                     // mc-mirror wall time, only on upload_completed / upload_failed
+  "duration_s":  0                     // rclone sync wall time, only on upload_completed / upload_failed
 }
 ```
 
@@ -52,7 +52,7 @@ Cross-cluster view across every edge that's ever pushed logs.
 |---|---|---|
 | **DICOMs uploaded (last 1h)** | `sum(sum_over_time(... event="upload_completed" \| unwrap dicoms [1h]))` | Sum of the `dicoms` field across every successful upload_completed event in the last hour. A single 1-DICOM session contributes 1. Events from before the `dicoms` field existed contribute 0 (the unwrap directive drops events missing the field). |
 | **S3 objects uploaded (last 1h)** | `sum(sum_over_time(... event="upload_completed" \| unwrap files [1h]))` | Same shape but uses `files`. Always strictly ≥ DICOMs because of the per-session MANIFEST.json. |
-| **Sessions uploaded (last 1h)** | `count_over_time(... event="upload_completed" [1h])` | Count of upload_completed log lines = count of sessions that finished `mc mirror` with exit 0. Each session contains 1 or more DICOMs + 1 MANIFEST.json. |
+| **Sessions uploaded (last 1h)** | `count_over_time(... event="upload_completed" [1h])` | Count of upload_completed log lines = count of sessions that finished `rclone sync` with exit 0. Each session contains 1 or more DICOMs + 1 MANIFEST.json. |
 | **Upload failures (last 1h)** | `count_over_time(... event="upload_failed" [1h])` | Count of upload_failed events. Should be a steady 0 in normal operation. Empty result renders as 0 via `noValue: "0"`. |
 
 ### Row 2 — Pipeline-health counters
@@ -130,12 +130,12 @@ Storage-layer view from Prometheus metrics scraped from the
 
 | Panel | Query | Meaning |
 |---|---|---|
-| **S3 LIST requests — ingest-bucket (1h)** | `sum(increase(SeaweedFS_s3_request_total{bucket="ingest-bucket",type="LIST",code="200"}[1h]))` | LIST requests are how `mc mirror` checks "what's already in the bucket". They occur every s3-uploader cycle (~every 30s). Reliable proxy for s3-uploader liveness. |
+| **S3 LIST requests — ingest-bucket (1h)** | `sum(increase(SeaweedFS_s3_request_total{bucket="ingest-bucket",type="LIST",code="200"}[1h]))` | LIST requests are how `rclone sync` checks "what's already in the bucket". They occur every s3-uploader cycle (~every 30s). Reliable proxy for s3-uploader liveness. |
 | **Volume server disk used** | `sum(SeaweedFS_volumeServer_total_disk_size)` | Total bytes on disk across all SeaweedFS volume files. Grows as data lands; SeaweedFS allocates new 30 GiB volumes as needed. |
 | **S3 requests/min (last 5m)** | `sum(rate(SeaweedFS_s3_request_total[5m])) * 60` | Rolling 5-min average S3 request rate scaled to per-minute. |
 | **Volumes (across all buckets)** | `max(SeaweedFS_volumeServer_volumes{type="volume"})` | Count of SeaweedFS volume files currently allocated. |
 | **S3 request rate by HTTP code** | `sum by (code) (rate(SeaweedFS_s3_request_total[5m]))` | One series per response code. A spike in 4xx/5xx indicates client errors or SeaweedFS distress. |
-| **S3 request rate by operation type** | `sum by (type) (rate(SeaweedFS_s3_request_total[5m]))` | Same data sliced by request type: PUT (uploads), GET (reads), LIST (catalog), DELETE. Note: SeaweedFS doesn't increment this counter for `mc mirror`'s actual multipart PUT bodies — those bypass the S3-layer counter and go through the volume server directly. So PUT here counts mostly the manifest object, not the DICOMs themselves; for DICOM-arrival accounting use Loki's `dicoms` field instead. |
+| **S3 request rate by operation type** | `sum by (type) (rate(SeaweedFS_s3_request_total[5m]))` | Same data sliced by request type: PUT (uploads), GET (reads), LIST (catalog), DELETE. Note: SeaweedFS doesn't increment this counter for `rclone sync`'s actual multipart PUT bodies — those bypass the S3-layer counter and go through the volume server directly. So PUT here counts mostly the manifest object, not the DICOMs themselves; for DICOM-arrival accounting use Loki's `dicoms` field instead. |
 
 ---
 

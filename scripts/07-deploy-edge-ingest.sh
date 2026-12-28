@@ -80,7 +80,7 @@ else
 fi
 
 # Phase 2: ensure namespace exists and push the CA bundle as a Secret. The
-# s3-uploader pod mounts this so mc can verify the seaweedfs-tls server cert
+# s3-uploader pod mounts this so rclone can verify the seaweedfs-tls server cert
 # (issued by ais-edge-ca-issuer).
 KUBECONFIG="$EDGE_KC" kubectl create namespace xnat-ingest --dry-run=client -o yaml \
     | KUBECONFIG="$EDGE_KC" kubectl apply -f -

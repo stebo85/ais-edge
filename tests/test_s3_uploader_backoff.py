@@ -34,12 +34,12 @@ class UploaderBackoffTest(unittest.TestCase):
                 "date": 'case "$1" in +%s) cat "$ROOT/clock";; *) echo now;; esac',
                 "sleep": 'now=$(( $(cat "$ROOT/clock") + $1 )); echo $now > "$ROOT/clock"\n'
                          '[ $now -lt "$LIMIT" ] || kill $PPID',
-                "mc": 'case "$*" in\n'
-                      '*mirror*staging/bad/*) echo "$(cat "$ROOT/clock") bad" >> "$ROOT/calls"\n'
+                "rclone": 'case "$*" in\n'
+                      'sync*staging/bad/*) echo "$(cat "$ROOT/clock") bad" >> "$ROOT/calls"\n'
                       '  left=$(cat "$ROOT/left"); [ "$left" -eq 0 ] && exit 0\n'
                       '  echo $((left - 1)) > "$ROOT/left"; exit 1;;\n'
-                      '*mirror*) echo "$(cat "$ROOT/clock") good" >> "$ROOT/calls";;\n'
-                      'pipe*) cat >/dev/null;;\nesac',
+                      'sync*) echo "$(cat "$ROOT/clock") good" >> "$ROOT/calls";;\n'
+                      'rcat*) cat >/dev/null;;\nesac',
             }
             for name, body in stubs.items():
                 path = bin_dir / name

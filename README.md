@@ -176,9 +176,9 @@ inbound ports from the internet or management network.
        │  └─ in-cluster DNS to seaweedfs  │         │      /data/staging/     │
        │                                  │         │                          │
        │  cert-manager: ais-edge-ca       │         │  s3-uploader pod         │
-       │  ├─ self-signed root (10 yr)     │         │   ├─ mc trusts ais-edge-│
+       │  ├─ self-signed root (10 yr)     │         │   ├─ rclone trusts our  │
        │  └─ issues server certs (1 yr)   │         │   │  ca via ca-bundle   │
-       │                                  │         │   └─ mc mirror →        │
+       │                                  │         │   └─ rclone sync →      │
        │                                  │         │      https://seaweedfs..│
        │                                  │         │                          │
        │                                  │         │  Credentials on edge:   │
@@ -218,7 +218,7 @@ inbound ports from the internet or management network.
    - PUTs label "xnat-ingest-skip" on the study
          │
          ▼
-4. s3-uploader (on edge, using `mc mirror`)
+4. s3-uploader (on edge, using `rclone sync`)
    - Reads staged sessions from /data/staging/
    - Mirrors to SeaweedFS at s3://ingest-bucket/staged/ (write-only key)
    - Deletes local /data/staging/ copy only after successful upload
@@ -244,34 +244,26 @@ incoming DICOM.
 
 ## How the S3 Uploader Works
 
-The `s3-uploader` pod runs on the edge worker using the `minio/mc` (MinIO Client) image.
-It's a simple shell loop — no custom code:
+The `s3-uploader` pod runs `rclone` on the edge worker in a simple shell loop:
 
 ```bash
-# Configure mc with the write-only credentials.
-# mc reads PEM files in /root/.mc/certs/CAs/ — we mount the ca-bundle Secret
-# there, so mc trusts our ais-edge-ca-signed seaweedfs-tls cert.
-mc alias set edge "https://seaweedfs.aisedge.local" "<access-key>" "<secret-key>"
-
-# Loop forever, checking every 30 seconds
+# The remote "edge" and its write-only credentials come from environment variables.
 while true; do
     for session_dir in /data/staging/*/; do
-        # Upload entire session directory to SeaweedFS, preserving structure
-        mc mirror --overwrite "$session_dir" "edge/ingest-bucket/staged/$session_name/"
-
-        # Delete local copy only after successful upload
-        rm -rf "$session_dir"
+        target="edge:ingest-bucket/incoming/$EDGE_NAME/$session_name"
+        # Delete the local copy only after the upload and its marker succeed
+        rclone sync --copy-links "$session_dir" "$target/" \
+          && printf complete | rclone rcat "$target/.upload_complete" \
+          && rm -rf "$session_dir"
     done
     sleep 30
 done
 ```
 
-`mc mirror` is like `rsync` for S3. Under the hood it:
-- Breaks large files into **multipart chunks** (handles 100GB+ files)
-- Uploads chunks in **parallel** for speed
-- Verifies **MD5 checksums** after each chunk
-- **Retries failed chunks** automatically
-- Only transfers **new/changed files** if re-run (delta sync)
+`rclone sync` is like `rsync` for S3. It uploads large files in parallel parts,
+verifies them, and skips files that already arrived when re-run. See
+[`docs/components/rclone.md`](docs/components/rclone.md) for the settings that
+matter with SeaweedFS.
 
 The actual protocol is standard HTTP PUT to the S3 API — the same protocol AWS S3 uses.
 If SeaweedFS is swapped for AWS S3, the uploader works without changes (just a different endpoint URL).
@@ -412,7 +404,7 @@ rm kubeconfig-edge-uqcai join-token-edge-uqcai
 | cert-manager | latest | Issues `ais-edge-ca` (10y root) + per-service server certs (1y, auto-renew) |
 | nginx-ingress | latest (helm) | hostNetwork :443. SSL passthrough enabled (k0s API + konnectivity); TLS termination for SeaweedFS. |
 | SeaweedFS | 3.99 | `chrislusf/seaweedfs:3.99` (last 3.x stable, avoids 4.18/4.19 filer memory regression — issue #9035). ClusterIP only; external access via Ingress. |
-| MinIO Client (mc) | latest | `minio/mc:latest` — vendor-neutral S3 client used by edge s3-uploader. Trusts `ais-edge-ca` via mounted ca-bundle Secret. |
+| rclone | 1.76.1 | `rclone/rclone`, pinned by digest — S3 client used by the edge s3-uploader. Trusts `ais-edge-ca` via the mounted ca-bundle Secret. |
 | Orthanc | 1.12.6 (plugins) | `jodogne/orthanc-plugins:1.12.6` — DICOM SCP on edge port 4242. Needs ≥ 1.12.0 for study-level labels. |
 | xnat-ingest | v0.1.0 | `ghcr.io/aswinnarayanan/xnat-ingest:v0.1.0` — logging-v3 + Orthanc REST-pull mode. |
 | local-path-provisioner | v0.0.30 | Default StorageClass for etcd PVCs |
@@ -605,7 +597,7 @@ kubectl apply --server-side=true -f https://docs.k0smotron.io/stable/install.yam
   production.
 - **First-time install needs internet on the edge VM.** The edge worker pulls the
   k0s binary from `get.k0s.sh` and container images from `quay.io`, `docker.io`, and
-  `ghcr.io` (k0s, konnectivity-agent, haproxy, xnat-ingest, minio/mc). Once installed,
+  `ghcr.io` (k0s, konnectivity-agent, haproxy, xnat-ingest) and Docker Hub (rclone). Once installed,
   the edge needs only the single 443 connection back to management — no further
   registry access. For air-gapped sites, pre-stage the k0s binary at
   `/usr/local/bin/k0s` and drop a `k0s airgap`-style image bundle into
@@ -628,7 +620,7 @@ the SeaweedFS components into separate Deployments/StatefulSets:
 | Filer | Filesystem layer (required for S3) | 2+ replicas; backed by an external metadata store (Redis/ScyllaDB/Postgres) |
 | S3 gateway | S3 API endpoint | 2+ replicas behind a Service / load balancer |
 
-Edge clients (`mc mirror`) don't change — they still talk to the S3 endpoint. The
+Edge clients (`rclone sync`) don't change — they still talk to the S3 endpoint. The
 internal architecture changes; the external API does not.
 
 ## XNAT Configuration
@@ -688,7 +680,7 @@ kubectl logs -n xnat-upload -l component=upload -f
 
 | Scenario | What happens | Recovery |
 |----------|-------------|---------|
-| Network drops mid-upload | SeaweedFS S3 multipart — completed chunks saved | mc retries on next loop cycle |
+| Network drops mid-upload | SeaweedFS S3 multipart — completed chunks saved | Retried after a backoff; the partly sent file starts again |
 | Edge VM crashes | Files safe in /data/staging/ | k0s auto-starts, pods resume |
 | SeaweedFS crashes | Edge uploads fail, files safe on edge | Pod auto-restarts, edge retries |
 | Management node crashes | Edge files accumulate locally | Management restarts, edge reconnects |
@@ -739,9 +731,9 @@ reaches the API server. Useful when debugging or reviewing the design.
   │     mounts    ConfigMaps orthanc-config/-scripts                              │
   │   xnat-ingest-sort   loop 60s, REST-pull from orthanc.xnat-ingest.svc:8042    │
   │                      hardlinks /data/orthanc-storage → /data/staging          │
-  │   s3-uploader        loop 30s, runs:  mc mirror /data/staging  edge/bucket    │
+  │   s3-uploader        loop 30s, runs:  rclone sync /data/staging edge:bucket   │
   │     env       S3_ENDPOINT=https://seaweedfs.aisedge.local                     │
-  │     mount     Secret ca-bundle (= ais-edge-ca.crt) → /root/.mc/certs/CAs/     │
+  │     mount     Secret ca-bundle (= ais-edge-ca.crt) → /etc/ais-edge-ca/        │
   │     hostAliases   3 aisedge.local names → MGMT_NODE_IP                        │
   │   hostPath    /data/xnat-ingest/{orthanc-storage,staging}                     │
   │   Secret      s3-edge-credentials   (write+list scoped to ingest-bucket)      │
@@ -813,7 +805,7 @@ reaches the API server. Useful when debugging or reviewing the design.
 ```
   ais-edge-ca (10 yr root)  ──signs──►  seaweedfs-tls   (presented by nginx)
                                             ▲
-                                            └─ trusted by edge mc via mounted
+                                            └─ trusted by edge rclone via mounted
                                                ca-bundle Secret (= ais-edge-ca.crt)
 
   k0smotron cluster CA      ──signs──►  k0s API server cert (kmc-edge-dev-0)
@@ -865,7 +857,7 @@ All connections are outbound from the edge to the management node on a single po
 - TLS port 443 — multiplexed by SNI:
   - `k0s.aisedge.local` → k0s API server (kubelet → API)
   - `konnect.aisedge.local` → konnectivity tunnel (API → kubelet via reverse tunnel)
-  - `seaweedfs.aisedge.local` → SeaweedFS S3 (mc mirror data uploads)
+  - `seaweedfs.aisedge.local` → SeaweedFS S3 (rclone data uploads)
 The management node sends commands back through the konnectivity tunnel (edge-initiated).
 
 **Q: What is konnectivity?**
@@ -1062,7 +1054,7 @@ SNI. Three components make this work:
 
 **3. Edge trust**
 - Each edge cluster gets a Secret `xnat-ingest/ca-bundle` containing `ais-edge-ca.crt`.
-- The `s3-uploader` pod mounts it at `/root/.mc/certs/CAs/ca.crt` so `mc` trusts our CA.
+- The `s3-uploader` pod mounts it at `/etc/ais-edge-ca/ca.crt` so `rclone` trusts our CA.
 - Edge worker kubelet: standard k0s mTLS — kubelet uses the auto-generated kubeconfig
   CA cert (k0smotron's CA, not `ais-edge-ca`) for API server verification.
 
@@ -1073,15 +1065,15 @@ SNI. Three components make this work:
 - The child cluster's CoreDNS gets a `hosts` plugin entry so the konnectivity-agent
   (which uses cluster DNS, not host /etc/hosts) can also resolve them.
 
-**Trust chain at handshake time (e.g. mc upload from edge to SeaweedFS):**
+**Trust chain at handshake time (e.g. rclone upload from edge to SeaweedFS):**
 ```
-edge mc client
+edge rclone client
   ├─ resolves seaweedfs.aisedge.local → MGMT_NODE_IP (via /etc/hosts in pod)
   ├─ opens TCP to MGMT_NODE_IP:443
   ├─ TLS ClientHello includes SNI=seaweedfs.aisedge.local
   ├─ mgmt nginx-ingress matches Ingress, terminates TLS using seaweedfs-tls Secret
   ├─ presents server cert (signed by ais-edge-ca)
-  ├─ mc validates cert against /root/.mc/certs/CAs/ca.crt (= ais-edge-ca.crt)
+  ├─ rclone validates cert against /etc/ais-edge-ca/ca.crt (= ais-edge-ca.crt)
   └─ chain verifies → S3 PUT proceeds over TLS
 ```
 
@@ -1186,7 +1178,7 @@ konnectivity-agent pod: `KUBECONFIG=kubeconfig-<edge> kubectl get pods -n
 kube-system -l k8s-app=konnectivity-agent`. Restarts on the agent are the
 classic symptom of a middlebox kicking the tunnel.
 
-The data path (DICOM upload via `mc mirror` to SeaweedFS) does NOT use
+The data path (DICOM upload via `rclone sync` to SeaweedFS) does NOT use
 konnectivity — it is plain HTTPS REST and tolerates short connection drops
 naturally. Konnectivity disruption affects only central-admin visibility, not
 data integrity.
