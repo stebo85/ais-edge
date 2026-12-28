@@ -91,7 +91,7 @@ data:
               source: loki-ruler
             annotations:
               summary: "Session {{ $labels.session }} on {{ $labels.cluster }} has been uploading for 15+ minutes"
-              description: "rclone sync started but did not complete within the expected window. Could be a slow network, large session, or stuck retry."
+              description: "rclone copy started but did not complete within the expected window. Could be a slow network, large session, or stuck retry."
 
           - alert: XNATBacklogGrowing
             # Sessions arriving in S3 faster than they're consumed by

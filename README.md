@@ -178,7 +178,7 @@ inbound ports from the internet or management network.
        │  cert-manager: ais-edge-ca       │         │  s3-uploader pod         │
        │  ├─ self-signed root (10 yr)     │         │   ├─ rclone trusts our  │
        │  └─ issues server certs (1 yr)   │         │   │  ca via ca-bundle   │
-       │                                  │         │   └─ rclone sync →      │
+       │                                  │         │   └─ rclone copy →      │
        │                                  │         │      https://seaweedfs..│
        │                                  │         │                          │
        │                                  │         │  Credentials on edge:   │
@@ -218,7 +218,7 @@ inbound ports from the internet or management network.
    - PUTs label "xnat-ingest-skip" on the study
          │
          ▼
-4. s3-uploader (on edge, using `rclone sync`)
+4. s3-uploader (on edge, using `rclone copy`)
    - Reads staged sessions from /data/staging/
    - Mirrors to SeaweedFS at s3://ingest-bucket/staged/ (write-only key)
    - Deletes local /data/staging/ copy only after successful upload
@@ -249,10 +249,12 @@ The `s3-uploader` pod runs `rclone` on the edge worker in a simple shell loop:
 ```bash
 # The remote "edge" and its write-only credentials come from environment variables.
 while true; do
-    for session_dir in /data/staging/*/; do
+    # Sessions are first moved to __uploading__/, so late files form a new batch
+    for session_dir in /data/staging/__uploading__/*/; do
         target="edge:ingest-bucket/incoming/$EDGE_NAME/$session_name"
-        # Delete the local copy only after the upload and its marker succeed
-        rclone sync --copy-links "$session_dir" "$target/" \
+        # Delete the local copy only after the upload, check and marker succeed
+        rclone copy --checksum --copy-links "$session_dir" "$target/" \
+          && rclone check --one-way --size-only --copy-links "$session_dir" "$target/" \
           && printf complete | rclone rcat "$target/.upload_complete" \
           && rm -rf "$session_dir"
     done
@@ -260,7 +262,7 @@ while true; do
 done
 ```
 
-`rclone sync` is like `rsync` for S3. It uploads large files in parallel parts,
+`rclone copy` is like `rsync` for S3. It uploads large files in parallel parts,
 verifies them, and skips files that already arrived when re-run. See
 [`docs/components/rclone.md`](docs/components/rclone.md) for the settings that
 matter with SeaweedFS.
@@ -621,7 +623,7 @@ the SeaweedFS components into separate Deployments/StatefulSets:
 | Filer | Filesystem layer (required for S3) | 2+ replicas; backed by an external metadata store (Redis/ScyllaDB/Postgres) |
 | S3 gateway | S3 API endpoint | 2+ replicas behind a Service / load balancer |
 
-Edge clients (`rclone sync`) don't change — they still talk to the S3 endpoint. The
+Edge clients (`rclone copy`) don't change — they still talk to the S3 endpoint. The
 internal architecture changes; the external API does not.
 
 ## XNAT Configuration
@@ -732,7 +734,7 @@ reaches the API server. Useful when debugging or reviewing the design.
   │     mounts    ConfigMaps orthanc-config/-scripts                              │
   │   xnat-ingest-sort   loop 60s, REST-pull from orthanc.xnat-ingest.svc:8042    │
   │                      hardlinks /data/orthanc-storage → /data/staging          │
-  │   s3-uploader        loop 30s, runs:  rclone sync /data/staging edge:bucket   │
+  │   s3-uploader        loop 30s, runs:  rclone copy /data/staging edge:bucket   │
   │     env       S3_ENDPOINT=https://seaweedfs.aisedge.local                     │
   │     mount     Secret ca-bundle (= ais-edge-ca.crt) → /etc/ais-edge-ca/        │
   │     hostAliases   3 aisedge.local names → MGMT_NODE_IP                        │
@@ -1179,7 +1181,7 @@ konnectivity-agent pod: `KUBECONFIG=kubeconfig-<edge> kubectl get pods -n
 kube-system -l k8s-app=konnectivity-agent`. Restarts on the agent are the
 classic symptom of a middlebox kicking the tunnel.
 
-The data path (DICOM upload via `rclone sync` to SeaweedFS) does NOT use
+The data path (DICOM upload via `rclone copy` to SeaweedFS) does NOT use
 konnectivity — it is plain HTTPS REST and tolerates short connection drops
 naturally. Konnectivity disruption affects only central-admin visibility, not
 data integrity.

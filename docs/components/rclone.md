@@ -12,13 +12,20 @@ edge node could no longer obtain it.
 The `s3-uploader` Deployment on every edge runs `rclone` in a shell loop,
 defined inline in `manifests/02-edge/xnat-ingest.yaml.tpl`. Every 30 seconds it:
 
-1. Scans `/data/staging/*/` for completed session directories.
-2. Runs `rclone sync` for each into
-   `s3://ingest-bucket/incoming/<edge>/<session>/`.
-3. On success, publishes a `.upload_complete` marker (`rclone rcat`). The
-   central `xnat-ingest-upload` wrapper promotes the session to
-   `staged/<session>/` with a SeaweedFS filer metadata-only move.
-4. Deletes the local copy.
+1. Moves each staged session that has been unchanged for two minutes into
+   `/data/staging/__uploading__/`. This freezes the batch: the sorter merges late
+   files into sessions of the same name, and those now form the next batch.
+2. Waits if an earlier batch of that session is still in
+   `s3://ingest-bucket/incoming/<edge>/<session>/` with its marker
+   (`upload_waiting`), so two batches never mix.
+3. Runs `rclone copy`, then `rclone check` to confirm every file arrived.
+4. Publishes a `.upload_complete` marker (`rclone rcat`). The central
+   `xnat-ingest-upload` wrapper promotes the session to `staged/<session>/` with a
+   SeaweedFS filer metadata-only move.
+5. Deletes the local batch.
+
+A batch left in `__uploading__` by a restart is resumed. The Deployment uses the
+`Recreate` strategy so that two uploaders never run at once.
 
 It also publishes edge health files, and logs one JSON line per event.
 
@@ -39,6 +46,8 @@ Settings that must stay:
 | `RCLONE_S3_MAX_UPLOAD_PARTS=900` | SeaweedFS 4.00 rejects uploads above about 1,000 parts (`InvalidPart`). rclone enlarges the parts to fit, so there is no fixed file size limit. |
 | `RCLONE_DISABLE_HTTP2=true` | HTTP/2 through the nginx ingress gave 15 MiB/s from rsl60; HTTP/1.1 gave about 70 MiB/s. |
 | `--copy-links` | By default rclone skips symlinks and exits 0; the staged copy would then be deleted without being uploaded. A broken link now fails the upload and keeps the data. |
+| `copy`, not `sync` | `sync` deletes remote files missing locally, which could remove an earlier batch not yet promoted. |
+| `--checksum` | A retry compares content, not just size and time. |
 | `--retries 1` | The loop's own backoff decides when to retry. |
 
 The `alias_*` event names date from `mc` and are kept because alerts match them.
@@ -53,9 +62,13 @@ KUBECONFIG=kubeconfig-edge-dev kubectl exec -n xnat-ingest \
 
 ## Failed uploads
 
+To go back to the `mc` version, let `__uploading__` drain first, or make sure the
+old script skips that directory; otherwise it is uploaded as a session.
+
 - After a failed session upload the uploader waits 5 min, 30 min, 2 h, then 6 h
   between attempts, and logs `upload_backoff`. Other sessions carry on. The
   waits are kept in the pod, so restarting `s3-uploader` retries immediately.
+- A session holding a socket, pipe, device or broken link fails and is kept.
 - A retry skips files that already arrived; a partly uploaded file starts again.
 - Parts left by failed uploads are removed centrally once idle for 3 hours
   (`ingest-uploaded-retention` CronJob in ais-devstack).
@@ -71,8 +84,8 @@ KUBECONFIG=kubeconfig-edge-dev kubectl exec -n xnat-ingest \
 The uploader was stuck in `ImagePullBackOff` from 2026-12-03 while
 `minio/mc:latest` used the implicit `Always` pull policy. The sorter and
 local heartbeats stayed healthy, but both published heartbeats became stale
-and nine sessions accumulated in staging. Pinning the already-cached image
-digest above with `IfNotPresent` restored the uploader. Keep the same pin
+and nine sessions accumulated in staging. Pinning the already-cached `mc` image
+digest with `IfNotPresent` restored the uploader. Keep the same pin
 and policy in the deployment template so a later deployment retains the fix.
 New nodes still need registry access to obtain the image initially.
 

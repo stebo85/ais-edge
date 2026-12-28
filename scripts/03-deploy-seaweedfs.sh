@@ -151,6 +151,7 @@ kubectl wait --for=condition=Ready pods -l app=seaweedfs -n seaweedfs --timeout=
 
 # 6. Install rclone (S3 client). MinIO withdrew the mc download in 2026.
 if ! command -v rclone &>/dev/null; then
+    (  # subshell, so the temporary directory is always removed
     RCLONE_VERSION=v1.76.1
     case "$(uname -m)" in
         x86_64)  RCLONE_ARCH=amd64; RCLONE_SHA256=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31 ;;
@@ -159,11 +160,12 @@ if ! command -v rclone &>/dev/null; then
     esac
     RCLONE_NAME="rclone-${RCLONE_VERSION}-linux-${RCLONE_ARCH}"
     RCLONE_TMP=$(mktemp -d)
+    trap 'rm -r "$RCLONE_TMP"' EXIT
     curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/${RCLONE_NAME}.zip" -o "${RCLONE_TMP}/rclone.zip"
     echo "${RCLONE_SHA256}  ${RCLONE_TMP}/rclone.zip" | sha256sum -c -
     python3 -m zipfile -e "${RCLONE_TMP}/rclone.zip" "${RCLONE_TMP}"
     sudo install -o root -g root -m 0755 "${RCLONE_TMP}/${RCLONE_NAME}/rclone" /usr/local/bin/rclone
-    rm -r "${RCLONE_TMP}"
+    )
 fi
 
 # 7. Create bucket via in-cluster ClusterIP — start a background port-forward
@@ -211,9 +213,11 @@ fi
 # Persist a localhost remote for admin convenience: subsequent admin runs
 # can `kubectl port-forward -n seaweedfs svc/seaweedfs 8333:8333 &` and then
 # `rclone lsf seaweed-admin:`. We don't keep the port-forward running.
+# This stores the admin key in this user's rclone.conf (mode 0600).
 rclone config create seaweed-admin s3 provider=SeaweedFS \
     endpoint="http://localhost:8333" access_key_id="${S3_ADMIN_ACCESS_KEY}" \
-    secret_access_key="${S3_ADMIN_SECRET_KEY}" --non-interactive >/dev/null || true
+    secret_access_key="${S3_ADMIN_SECRET_KEY}" --non-interactive >/dev/null \
+    || echo "WARNING: could not save the seaweed-admin remote; admin rclone commands will need it"
 
 echo "=== 03: Complete ==="
 echo "SeaweedFS S3 API (TLS, edge):  https://${SEAWEEDFS_HOSTNAME}  (via nginx-ingress :${INGRESS_PORT})"

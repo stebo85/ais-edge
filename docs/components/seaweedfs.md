@@ -9,7 +9,7 @@ sites and XNAT. Apache 2.0 licensed.
 ## Role in this stack
 
 The DICOM staging buffer. Edge sites upload session directories via S3
-PUT (`rclone sync`) into the `ingest-bucket` `staged/` prefix. The
+PUT (`rclone copy`) into the `ingest-bucket` `staged/` prefix. The
 management-side `xnat-ingest-upload` pod polls the bucket and forwards
 new sessions to XNAT. SeaweedFS also stores the observability stack's
 logs (Loki writes chunked log data to a separate `logs-bucket`).

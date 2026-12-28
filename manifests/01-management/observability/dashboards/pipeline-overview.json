@@ -37,7 +37,7 @@
     {
       "type": "stat",
       "title": "Sessions uploaded (last 1h)",
-      "description": "Count of upload_completed events. One per session that finished rclone sync with exit 0. Each session contains 1 or more DICOMs plus 1 MANIFEST.json.",
+      "description": "Count of upload_completed events. One per session that finished rclone copy with exit 0. Each session contains 1 or more DICOMs plus 1 MANIFEST.json.",
       "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [{
@@ -50,7 +50,7 @@
     {
       "type": "stat",
       "title": "Upload failures (last 1h)",
-      "description": "Count of upload_failed events (rclone sync returned non-zero). 0 = pipeline healthy.",
+      "description": "Count of upload_failed events (rclone copy returned non-zero). 0 = pipeline healthy.",
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [{

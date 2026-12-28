@@ -1290,7 +1290,7 @@ spec:
             name: xnat-ingest-sort-wrapper
 ---
 # S3 uploader: watches /data/staging for completed sessions, mirrors them
-# to SeaweedFS via the S3 API using `rclone sync`. rclone handles multipart
+# to SeaweedFS via the S3 API using `rclone copy`. rclone handles multipart
 # upload, parallel chunks and checksums. It replaced the MinIO client (mc),
 # whose project was archived and whose images were withdrawn in 2026.
 #
@@ -1310,6 +1310,10 @@ metadata:
     component: s3-uploader
 spec:
   replicas: 1
+  # Two uploaders must never work on the same batch
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       app: xnat-ingest
@@ -1473,20 +1477,69 @@ spec:
               }
               publish_health_loop &
 
-              while true; do
-                # The central platform monitor reads the health objects, so
-                # blocked raw folders and fallback DICOM routing cannot be
-                # silent even where the optional Loki stack is not installed.
-                for session_dir in /data/staging/*/; do
-                  session_name=$(basename "$session_dir")
+              # The sorter merges late files into a staged session of the same
+              # name. Uploading and then deleting that directory would also
+              # delete files that arrived during the upload. So each batch is
+              # first moved aside, which freezes it: later files form a new
+              # batch. A batch left here by a restart is simply resumed.
+              UPLOADING=/data/staging/__uploading__
+              mkdir -p "$UPLOADING"
+              # Uploaded batches whose deletion a restart interrupted
+              rm -rf "$UPLOADING"/.done-*
 
-                  # Skip internal staging directories created by xnat-ingest sort
-                  case "$session_name" in
-                    __build__|__invalid__|__metadata__|__samba_build__|"*") continue ;;
-                  esac
+              claim_sessions() {
+                for staged_dir in /data/staging/*/; do
+                  session_name=$(basename "$staged_dir")
+                  # Skip internal directories
+                  case "$session_name" in __*__|"*") continue ;; esac
+                  # One batch per session at a time
+                  [ -e "${UPLOADING}/${session_name}" ] && continue
+                  # A merge touches directories as it goes; let it settle
+                  recent=$(find "$staged_dir" -type d -mmin -2) || continue
+                  [ -z "$recent" ] || continue
+                  mv "${staged_dir%/}" "${UPLOADING}/${session_name}" \
+                    || jlog claim_failed "$session_name" "could not move the session aside; will retry"
+                done
+              }
+
+              # 0: the previous batch still awaits central promotion, 1: it does
+              # not, 2: unknown. rclone exits 3 when the prefix does not exist.
+              previous_batch_waiting() {
+                listing=$(rclone lsf "$1" --retries 1 --low-level-retries 1)
+                case $? in 0) ;; 3) return 1 ;; *) return 2 ;; esac
+                printf '%s\n' "$listing" | grep -qxF .upload_complete
+              }
+
+              while true; do
+                claim_sessions
+                for session_dir in "$UPLOADING"/*/; do
+                  session_name=$(basename "$session_dir")
+                  [ "$session_name" = "*" ] && continue
 
                   backoff_read "$session_name"
                   [ "$(date +%s)" -lt "$next_try" ] && continue
+
+                  incoming_target="edge:${S3_BUCKET}/incoming/${EDGE_NAME}/${session_name}/"
+
+                  # Never write into a batch the central side has yet to move.
+                  previous_batch_waiting "$incoming_target"
+                  case $? in
+                    0) jlog upload_waiting "$session_name" "previous batch is not promoted yet"
+                       echo "$fails $(( $(date +%s) + 300 ))" > "${BACKOFF_DIR}/${session_name}"
+                       continue ;;
+                    2) jlog upload_skipped "$session_name" "S3 endpoint probe failed — preserving staged data for next retry"
+                       continue ;;
+                  esac
+
+                  # rclone skips sockets, pipes and devices without an error, and
+                  # they would then be deleted. Broken links are caught here too.
+                  unsupported=$(find -L "$session_dir" ! -type f ! -type d | head -n 1)
+                  if [ -n "$unsupported" ]; then
+                    jlog upload_failed "$session_name" "session contains an unsupported file or broken link; preserving staged data"
+                    echo "unsupported entry: $unsupported" >&2
+                    backoff_after_failure "$session_name"
+                    continue
+                  fi
 
                   # du -sb prints "<bytes><tab><path>"; keep just the number.
                   bytes_raw=$(du -sb "$session_dir" 2>/dev/null)
@@ -1505,18 +1558,11 @@ spec:
                   jlog upload_started "$session_name" "" ",\"bytes\":${bytes},\"files\":${files},\"dicoms\":${dicoms}"
 
                   start_ts=$(date +%s)
-                  incoming_target="edge:${S3_BUCKET}/incoming/${EDGE_NAME}/${session_name}/"
 
-                  # Re-check the endpoint immediately before the upload. If the S3 endpoint went
-                  # away mid-loop, this skips the upload (and the rm) so
-                  # the staged data is preserved for the next retry.
-                  if ! probe_remote; then
-                    jlog upload_skipped "$session_name" "S3 endpoint probe failed — preserving staged data for next retry" ""
-                    continue
-                  fi
-
-                  # rclone sync: rsync-for-S3. Files already uploaded are skipped
-                  # on a retry; a partly uploaded file starts again.
+                  # rclone copy never deletes at the destination. Files already
+                  # uploaded are skipped on a retry if their checksum matches; a
+                  # partly uploaded file starts again. rclone check then confirms
+                  # that every file is there before anything is deleted here.
                   # --use-json-log emits one JSON line per object transferred,
                   # indexed by Vector alongside our own events.
                   # --copy-links: by default rclone skips symlinks and still
@@ -1525,21 +1571,25 @@ spec:
                   #
                   # Upload to an incoming prefix first. The management-side
                   # xnat-ingest-upload pod watches only staged/, so it cannot
-                  # import a half-uploaded session. Once the sync succeeds,
+                  # import a half-uploaded session. Once the copy succeeds,
                   # publish a .upload_complete marker object; the central
                   # wrapper promotes incoming/ -> staged/ with a SeaweedFS
                   # filer metadata-only move (no second byte copy through the
                   # central disk) and sweeps the marker out of staged/.
-                  if rclone sync --copy-links --retries 1 \
+                  if rclone copy --checksum --copy-links --retries 1 \
                       --use-json-log --log-level INFO --stats 5m \
                       --transfers "${S3_UPLOAD_MAX_WORKERS}" \
                       --bwlimit "${S3_UPLOAD_LIMIT_UPLOAD}" \
+                      "$session_dir" "$incoming_target" \
+                    && rclone check --one-way --size-only --copy-links --retries 1 \
                       "$session_dir" "$incoming_target"; then
                     if printf 'complete' | rclone rcat "${incoming_target}.upload_complete"; then
                       duration=$(( $(date +%s) - start_ts ))
                       jlog upload_completed "$session_name" "" \
                         ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
-                      rm -rf "$session_dir"
+                      # Rename first: a half-deleted batch must never be resumed
+                      mv "${session_dir%/}" "${UPLOADING}/.done-${session_name}" \
+                        && rm -rf "${UPLOADING}/.done-${session_name}"
                       rm -f "${BACKOFF_DIR}/${session_name}"
                     else
                       duration=$(( $(date +%s) - start_ts ))
@@ -1549,7 +1599,7 @@ spec:
                     fi
                   else
                     duration=$(( $(date +%s) - start_ts ))
-                    jlog upload_failed "$session_name" "rclone sync non-zero exit; will retry after backoff" \
+                    jlog upload_failed "$session_name" "rclone copy or check failed; will retry after backoff" \
                       ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
                     backoff_after_failure "$session_name"
                   fi

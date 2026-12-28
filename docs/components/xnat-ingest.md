@@ -86,7 +86,7 @@ shape is fixed and is what every Grafana panel + Loki ruler alert reads:
   "bytes":       538740,               // total session size on disk (du -sb)
   "files":       2,                    // count of staged files: DICOMs + manifest + any other per-session metadata
   "dicoms":      1,                    // subset of `files` matching *.dcm / *.DCM
-  "duration_s":  0                     // rclone sync wall time, present on upload_completed and upload_failed
+  "duration_s":  0                     // rclone copy wall time, present on upload_completed and upload_failed
 }
 ```
 
