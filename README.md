@@ -483,10 +483,11 @@ kubectl port-forward -n seaweedfs svc/seaweedfs 8888:8888 &  # filer   http://lo
 # SeaweedFS from edge (with CA verification)
 ssh ubuntu@<EDGE_IP> "curl --cacert /tmp/ais-edge-ca.crt https://seaweedfs.aisedge.local/"
 
-# SeaweedFS bucket contents (mgmt-side via port-forward + mc alias)
+# SeaweedFS bucket contents (mgmt-side via port-forward + rclone)
 kubectl port-forward -n seaweedfs svc/seaweedfs 8333:8333 &
-mc alias set seaweed-admin http://localhost:8333 <admin-key> <admin-secret>
-mc ls seaweed-admin/ingest-bucket/staged/        # list sessions in bucket
+rclone config create seaweed-admin s3 provider=SeaweedFS endpoint=http://localhost:8333 \
+  access_key_id=<admin-key> secret_access_key=<admin-secret>
+rclone lsf seaweed-admin:ingest-bucket/staged/        # list sessions in bucket
 
 # XNAT connectivity
 curl -sk <XNAT_URL>                              # should return HTML
@@ -512,14 +513,14 @@ kubectl port-forward -n seaweedfs svc/seaweedfs 8888:8888 &
 xdg-open http://localhost:8888
 ```
 
-For an S3-style admin experience, port-forward 8333 and use `mc`:
+For an S3-style admin experience, port-forward 8333 and use `rclone`:
 
 ```bash
 kubectl port-forward -n seaweedfs svc/seaweedfs 8333:8333 &
-mc alias set seaweed-admin http://localhost:8333 <admin-key> <admin-secret>
-mc ls seaweed-admin/                                    # list buckets
-mc ls --recursive seaweed-admin/ingest-bucket/staged/   # list sessions
-mc admin info seaweed-admin                             # cluster info
+rclone config create seaweed-admin s3 provider=SeaweedFS endpoint=http://localhost:8333 \
+  access_key_id=<admin-key> secret_access_key=<admin-secret>
+rclone lsd seaweed-admin:                                    # list buckets
+rclone lsf -R seaweed-admin:ingest-bucket/staged/   # list sessions
 ```
 
 ## Updating Components
@@ -939,7 +940,7 @@ Pin specific pods to specific workers using `nodeSelector` in the manifest.
 
 This setup uses self-hosted SeaweedFS by default, but you can swap it for AWS S3 (or any
 S3-compatible service like Google Cloud Storage, Backblaze B2, MinIO, Garage, Ceph RGW)
-with minimal changes — `mc` and `boto3` speak vanilla S3.
+with minimal changes — `rclone` and `boto3` speak vanilla S3.
 
 ### What Changes
 

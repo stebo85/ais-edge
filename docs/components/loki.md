@@ -64,10 +64,11 @@ kubectl -n observability get pod -l app.kubernetes.io/name=loki
 # Logs
 kubectl -n observability logs -l app.kubernetes.io/name=loki
 
-# Inspect what's in the bucket (admin-side mc alias)
+# Inspect what's in the bucket (admin-side rclone remote)
 kubectl -n seaweedfs port-forward svc/seaweedfs 8333:8333 &
-mc alias set seaweed-admin http://localhost:8333 seaweedadmin <secret>
-mc ls --recursive seaweed-admin/logs-bucket/ | head
+rclone config create seaweed-admin s3 provider=SeaweedFS endpoint=http://localhost:8333 \
+  access_key_id=seaweedadmin secret_access_key=<secret>
+rclone lsf -R seaweed-admin:logs-bucket/ | head
 
 # Query from CLI (logcli) — install with `go install ...logcli`
 logcli --addr=https://loki.aisedge.local --tls-skip-verify=false \

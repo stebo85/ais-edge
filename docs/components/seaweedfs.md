@@ -9,7 +9,7 @@ sites and XNAT. Apache 2.0 licensed.
 ## Role in this stack
 
 The DICOM staging buffer. Edge sites upload session directories via S3
-PUT (`mc mirror`) into the `ingest-bucket` `staged/` prefix. The
+PUT (`rclone sync`) into the `ingest-bucket` `staged/` prefix. The
 management-side `xnat-ingest-upload` pod polls the bucket and forwards
 new sessions to XNAT. SeaweedFS also stores the observability stack's
 logs (Loki writes chunked log data to a separate `logs-bucket`).
@@ -21,7 +21,7 @@ logs (Loki writes chunked log data to a separate `logs-bucket`).
 - **In-cluster network** (its own Service)
 - **No outbound network** — fully passive; only accepts requests
 - **S3 IAM identities** in the `s3-config` ConfigMap, scoped per writer:
-  - `admin` — full access to everything (used by mgmt mc + upload pod)
+  - `admin` — full access to everything (used by mgmt rclone + upload pod)
   - `<edge-name>` — write+list scoped to `ingest-bucket` only
   - `loki-writer` — read+write+list scoped to `logs-bucket` only
 
@@ -55,8 +55,9 @@ kubectl get pods -n seaweedfs
 
 # In-cluster S3 (admin)
 kubectl port-forward -n seaweedfs svc/seaweedfs 8333:8333 &
-mc alias set seaweed http://localhost:8333 seaweedadmin <secret>
-mc ls seaweed/ingest-bucket/staged/    # see staged sessions
+rclone config create seaweed s3 provider=SeaweedFS endpoint=http://localhost:8333 \
+  access_key_id=seaweedadmin secret_access_key=<secret>
+rclone lsf seaweed:ingest-bucket/staged/    # see staged sessions
 
 # Master + filer admin UIs
 kubectl port-forward -n seaweedfs svc/seaweedfs 9333:9333 &  # master
@@ -72,7 +73,7 @@ bash scripts/03-deploy-seaweedfs.sh
 - **All-in-one** — master + volume + filer + S3 in a single pod for
   the MVP. No separate components to operate
 - **Apache 2.0** — clean licensing
-- **S3-compatible** — every S3 client (mc, boto3, AWS SDK) works
+- **S3-compatible** — every S3 client (rclone, boto3, AWS SDK) works
 - **Cheap on disk** — Haystack format keeps small files efficient
 - **Built-in Prometheus metrics** on `:9324`
 

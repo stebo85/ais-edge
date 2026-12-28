@@ -26,7 +26,7 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-body-size: "50g"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    # Allow chunked uploads (mc multipart)
+    # Allow chunked uploads (rclone multipart)
     nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
 spec:
   ingressClassName: nginx

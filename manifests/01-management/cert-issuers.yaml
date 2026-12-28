@@ -9,7 +9,7 @@
 # Server certs (SeaweedFS, etc.) reference "ais-edge-ca-issuer" as their
 # issuerRef. The public part of the CA is exported to ais-edge-ca.crt
 # by scripts/02b-bootstrap-ca.sh and distributed to edge clusters as a
-# Secret named "ca-bundle" (used by mc and any in-cluster client).
+# Secret named "ca-bundle" (used by rclone and any in-cluster client).
 # =============================================================================
 ---
 apiVersion: cert-manager.io/v1

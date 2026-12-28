@@ -149,10 +149,21 @@ done
 echo "Waiting for SeaweedFS pod to be Ready..."
 kubectl wait --for=condition=Ready pods -l app=seaweedfs -n seaweedfs --timeout=300s
 
-# 6. Install mc (also speaks vanilla S3 — works against SeaweedFS)
-if ! command -v mc &>/dev/null; then
-    curl -sL https://dl.min.io/client/mc/release/linux-amd64/mc -o /tmp/mc
-    sudo install -o root -g root -m 0755 /tmp/mc /usr/local/bin/mc && rm -f /tmp/mc
+# 6. Install rclone (S3 client). MinIO withdrew the mc download in 2026.
+if ! command -v rclone &>/dev/null; then
+    RCLONE_VERSION=v1.76.1
+    case "$(uname -m)" in
+        x86_64)  RCLONE_ARCH=amd64; RCLONE_SHA256=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31 ;;
+        aarch64) RCLONE_ARCH=arm64; RCLONE_SHA256=3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698 ;;
+        *) echo "ERROR: install rclone manually for $(uname -m)"; exit 1 ;;
+    esac
+    RCLONE_NAME="rclone-${RCLONE_VERSION}-linux-${RCLONE_ARCH}"
+    RCLONE_TMP=$(mktemp -d)
+    curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/${RCLONE_NAME}.zip" -o "${RCLONE_TMP}/rclone.zip"
+    echo "${RCLONE_SHA256}  ${RCLONE_TMP}/rclone.zip" | sha256sum -c -
+    python3 -m zipfile -e "${RCLONE_TMP}/rclone.zip" "${RCLONE_TMP}"
+    sudo install -o root -g root -m 0755 "${RCLONE_TMP}/${RCLONE_NAME}/rclone" /usr/local/bin/rclone
+    rm -r "${RCLONE_TMP}"
 fi
 
 # 7. Create bucket via in-cluster ClusterIP — start a background port-forward
@@ -164,12 +175,17 @@ kubectl port-forward -n seaweedfs svc/seaweedfs ${PF_PORT}:8333 \
 PF_PID=$!
 trap "rm -f $TMP_S3; kill ${PF_PID} 2>/dev/null || true" EXIT
 
+# Remote "seaweed" exists only in this script's environment
+export RCLONE_CONFIG_SEAWEED_TYPE=s3
+export RCLONE_CONFIG_SEAWEED_PROVIDER=SeaweedFS
+export RCLONE_CONFIG_SEAWEED_ENDPOINT="http://localhost:${PF_PORT}"
+export RCLONE_CONFIG_SEAWEED_ACCESS_KEY_ID="${S3_ADMIN_ACCESS_KEY}"
+export RCLONE_CONFIG_SEAWEED_SECRET_ACCESS_KEY="${S3_ADMIN_SECRET_KEY}"
+
 # Wait until port-forward is serving
 RETRIES=24
 for i in $(seq 1 $RETRIES); do
-    if mc alias set seaweed "http://localhost:${PF_PORT}" \
-        "${S3_ADMIN_ACCESS_KEY}" "${S3_ADMIN_SECRET_KEY}" 2>/dev/null \
-       && mc ls seaweed/ &>/dev/null; then
+    if rclone lsd seaweed: --retries 1 --low-level-retries 1 &>/dev/null; then
         break
     fi
     [ $i -eq $RETRIES ] && {
@@ -182,21 +198,22 @@ for i in $(seq 1 $RETRIES); do
     sleep 5
 done
 
-mc mb "seaweed/${S3_BUCKET}" --ignore-existing 2>/dev/null
+rclone mkdir "seaweed:${S3_BUCKET}"
 echo "Bucket '${S3_BUCKET}' ready"
 
 # Pre-create the observability logs bucket if configured. Loki writes its
 # chunked logs here. Skipped if the observability stack isn't enabled.
 if [ -n "${LOGS_BUCKET:-}" ]; then
-    mc mb "seaweed/${LOGS_BUCKET}" --ignore-existing 2>/dev/null
+    rclone mkdir "seaweed:${LOGS_BUCKET}"
     echo "Bucket '${LOGS_BUCKET}' ready (Loki backend)"
 fi
 
-# Persist a localhost mc alias for admin convenience: subsequent admin runs
+# Persist a localhost remote for admin convenience: subsequent admin runs
 # can `kubectl port-forward -n seaweedfs svc/seaweedfs 8333:8333 &` and then
-# `mc ls seaweed-admin/`. We don't keep the port-forward running.
-mc alias set seaweed-admin "http://localhost:8333" \
-    "${S3_ADMIN_ACCESS_KEY}" "${S3_ADMIN_SECRET_KEY}" 2>/dev/null || true
+# `rclone lsf seaweed-admin:`. We don't keep the port-forward running.
+rclone config create seaweed-admin s3 provider=SeaweedFS \
+    endpoint="http://localhost:8333" access_key_id="${S3_ADMIN_ACCESS_KEY}" \
+    secret_access_key="${S3_ADMIN_SECRET_KEY}" --non-interactive >/dev/null || true
 
 echo "=== 03: Complete ==="
 echo "SeaweedFS S3 API (TLS, edge):  https://${SEAWEEDFS_HOSTNAME}  (via nginx-ingress :${INGRESS_PORT})"
