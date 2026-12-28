@@ -62,10 +62,18 @@ KUBECONFIG=kubeconfig-edge-dev kubectl exec -n xnat-ingest \
   deploy/s3-uploader -- rclone lsf edge:ingest-bucket/incoming/
 ```
 
-## Failed uploads
+## Upgrading and rolling back
 
-To go back to the `mc` version, let `__uploading__` and `__queued__` drain first, or
-make sure the old script skips them; otherwise they are uploaded as sessions.
+Stop both `xnat-ingest-sort` and `s3-uploader` before changing either; script 07
+does this. An uploader that does not know `__uploading__` and `__queued__` uploads
+and deletes them as if they were sessions, so empty both before going back.
+
+When upgrading from an older uploader, `incoming/<edge>/` must hold no partial
+upload (a prefix without `.upload_complete`). The new uploader waits for such a
+prefix forever, keeping its data. After confirming that the session is still
+complete on the edge, delete the partial prefix.
+
+## Failed uploads
 
 - After a failed session upload the uploader waits 5 min, 30 min, 2 h, then 6 h
   between attempts, and logs `upload_backoff`. Other sessions carry on. The

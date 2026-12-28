@@ -1027,7 +1027,8 @@ data:
 
         session_name = f"{project}.{subject}.{visit_id}"
         target_dir = publish_dir / session_name
-        if target_dir.exists():
+        # Batches already queued for this session go first
+        if target_dir.exists() or (publish_dir / "__queued__" / session_name).exists():
             log(
                 "samba_stage_deferred",
                 group=group,

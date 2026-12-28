@@ -97,6 +97,17 @@ else
     echo "         Phase 2 TLS path will fail until the CA bundle is in place."
 fi
 
+# The sorter and uploader share the staging directory, and an older uploader
+# would upload and delete internal directories it does not know. Stop both
+# before changing either; the apply below starts them again.
+for d in xnat-ingest-sort s3-uploader; do
+    if KUBECONFIG="$EDGE_KC" kubectl get deploy "$d" -n xnat-ingest &>/dev/null; then
+        KUBECONFIG="$EDGE_KC" kubectl scale deploy "$d" -n xnat-ingest --replicas=0
+    fi
+done
+KUBECONFIG="$EDGE_KC" kubectl wait pod -n xnat-ingest -l 'component in (sort,s3-uploader)' \
+    --for=delete --timeout=120s
+
 # Deploy manifests — render_with_topology strips the {{#ONPREM_ONLY}}
 # hostAliases block when INSTALL_TOPOLOGY=cloud, leaving the pod with
 # normal DNS resolution.
