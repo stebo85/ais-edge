@@ -12,12 +12,14 @@ edge node could no longer obtain it.
 The `s3-uploader` Deployment on every edge runs `rclone` in a shell loop,
 defined inline in `manifests/02-edge/xnat-ingest.yaml.tpl`. Every 30 seconds it:
 
-1. Moves each staged session that has been unchanged for two minutes into
-   `/data/staging/__uploading__/`. This freezes the batch: the sorter merges late
-   files into sessions of the same name, and those now form the next batch.
-2. Waits if an earlier batch of that session is still in
-   `s3://ingest-bucket/incoming/<edge>/<session>/` with its marker
-   (`upload_waiting`), so two batches never mix.
+1. Moves each staged session into `/data/staging/__uploading__/` with one rename.
+   Every staged session is one complete batch. If the sorter produces another
+   batch for a session that is still staged, it waits in
+   `/data/staging/__queued__/<session>/` and is staged next. Batches are never
+   merged on the edge; the central side combines them in order.
+2. Waits until `s3://ingest-bucket/incoming/<edge>/<session>/` has been empty for
+   a minute, so a new batch never mixes with one the central side is still moving
+   or deleting (`upload_waiting`).
 3. Runs `rclone copy`, then `rclone check` to confirm every file arrived.
 4. Publishes a `.upload_complete` marker (`rclone rcat`). The central
    `xnat-ingest-upload` wrapper promotes the session to `staged/<session>/` with a
@@ -62,13 +64,18 @@ KUBECONFIG=kubeconfig-edge-dev kubectl exec -n xnat-ingest \
 
 ## Failed uploads
 
-To go back to the `mc` version, let `__uploading__` drain first, or make sure the
-old script skips that directory; otherwise it is uploaded as a session.
+To go back to the `mc` version, let `__uploading__` and `__queued__` drain first, or
+make sure the old script skips them; otherwise they are uploaded as sessions.
 
 - After a failed session upload the uploader waits 5 min, 30 min, 2 h, then 6 h
   between attempts, and logs `upload_backoff`. Other sessions carry on. The
   waits are kept in the pod, so restarting `s3-uploader` retries immediately.
 - A session holding a socket, pipe, device or broken link fails and is kept.
+- `upload_waiting` that persists means an earlier batch is stuck in `incoming/`:
+  look for `promotion blocked` in the `xnat-ingest-upload` logs. Nothing is lost
+  while it waits.
+- If the sorter cannot route its output, the output is kept in
+  `/data/staging/__invalid__/routing-failed.<time>`.
 - A retry skips files that already arrived; a partly uploaded file starts again.
 - Parts left by failed uploads are removed centrally once idle for 3 hours
   (`ingest-uploaded-retention` CronJob in ais-devstack).

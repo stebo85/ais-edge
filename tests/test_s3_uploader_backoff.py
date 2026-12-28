@@ -19,7 +19,7 @@ def uploader_script():
 
 
 class UploaderBackoffTest(unittest.TestCase):
-    def run_loop(self, failing_mirrors, seconds, prepare=None, hook="", listing="exit 3", check="exit 0"):
+    def run_loop(self, failing_mirrors, seconds, prepare=None, hook="", listing="exit 0", check="exit 0", find=None):
         """Return (copy attempts as (time, session), remaining sessions, stdout).
 
         hook runs inside every rclone copy; listing answers rclone lsf on a session.
@@ -31,9 +31,6 @@ class UploaderBackoffTest(unittest.TestCase):
                 (root / "staging" / name / "file").write_text("x")
             if prepare:
                 prepare(root / "staging")
-            for path in (root / "staging").rglob("*"):
-                if path.is_dir() and not path.name.startswith("fresh"):
-                    os.utime(path, (1, 1))
             (root / "clock").write_text("0")
             (root / "left").write_text(str(failing_mirrors))
             bin_dir = root / "bin"
@@ -51,10 +48,12 @@ copy*) name=${{*%/ edge:*}}; echo "$(cat "$ROOT/clock") ${{name##*/}}" >> "$ROOT
   {hook};;
 check*) {check};;
 "lsf edge:b/ "*) ;;
-lsf*) {listing};;
+"lsf -R"*) {listing};;
 rcat*) cat >/dev/null; echo "$2" >> "$ROOT/markers";;
 esac""",
             }
+            if find:
+                stubs["find"] = find
             for name, body in stubs.items():
                 path = bin_dir / name
                 path.write_text(f"#!/bin/sh\n{body}\n")
@@ -77,33 +76,33 @@ esac""",
             calls = [line.split() for line in log.read_text().splitlines()] if log.exists() else []
             staging = root / "staging"
             remaining = [p.name for p in staging.iterdir() if p.name != "__uploading__"]
-            remaining += [p.name for p in (staging / "__uploading__").iterdir()]
+            remaining += [p.name for p in (staging / "__uploading__").iterdir()
+                          if not p.name.startswith(".started-")]
             return [(int(t), s) for t, s in calls], sorted(remaining), result.stdout
 
     def test_waits_grow_and_other_sessions_continue(self):
         calls, remaining, out = self.run_loop(failing_mirrors=99, seconds=10000)
         self.assertEqual(self.stderr, "")
-        self.assertEqual([t for t, s in calls if s == "bad"], [0, 300, 2100, 9300])
-        self.assertEqual([t for t, s in calls if s == "good"], [0])
+        self.assertEqual([t for t, s in calls if s == "bad"], [60, 360, 2160, 9360])
+        self.assertEqual([t for t, s in calls if s == "good"], [60])
         self.assertEqual(remaining, ["bad"])
         self.assertIn('"failures":4,"retry_in_s":21600', out)
 
     def test_recovers_after_failure(self):
         calls, remaining, _ = self.run_loop(failing_mirrors=1, seconds=1000)
-        self.assertEqual([t for t, s in calls if s == "bad"], [0, 300])
+        self.assertEqual([t for t, s in calls if s == "bad"], [60, 360])
         self.assertEqual(remaining, [])
 
-    def test_files_arriving_during_upload_are_kept(self):
-        late = 'mkdir -p "$ROOT/staging/good"; [ -e "$ROOT/once" ] || echo new > "$ROOT/staging/good/late"; touch "$ROOT/once"'
-        calls, remaining, _ = self.run_loop(failing_mirrors=0, seconds=60, hook=late)
-        # The late file forms a new batch, which is still settling.
-        self.assertIn("good", remaining)
+    def test_batch_staged_during_upload_is_kept_and_uploaded(self):
+        late = ('[ -e "$ROOT/once" ] || { mkdir "$ROOT/staging/good"; '
+                'echo new > "$ROOT/staging/good/late"; }; touch "$ROOT/once"')
+        calls, remaining, out = self.run_loop(failing_mirrors=0, seconds=400, hook=late)
+        self.assertEqual([s for _, s in calls].count("good"), 2)
+        self.assertEqual(remaining, [])
 
-    def test_unsettled_session_is_not_claimed(self):
-        calls, remaining, _ = self.run_loop(
-            0, 100, prepare=lambda s: (s / "merging" / "fresh").mkdir(parents=True))
-        self.assertNotIn("merging", [s for _, s in calls])
-        self.assertIn("merging", remaining)
+    def test_prefix_must_stay_empty_for_a_minute(self):
+        calls, _, _ = self.run_loop(0, 100)
+        self.assertEqual([t for t, _ in calls], [60, 60])
 
     def test_waits_for_unpromoted_batch(self):
         calls, remaining, out = self.run_loop(0, 100, listing="echo a; echo .upload_complete")
@@ -112,6 +111,15 @@ esac""",
 
     def test_unknown_remote_state_uploads_nothing(self):
         calls, remaining, _ = self.run_loop(0, 100, listing="exit 1")
+        self.assertEqual((calls, remaining), ([], ["bad", "good"]))
+
+    def test_leftover_objects_block_a_new_batch(self):
+        # The central side may still be moving or deleting the earlier batch.
+        calls, remaining, _ = self.run_loop(0, 300, listing="echo scans/1.dcm")
+        self.assertEqual((calls, remaining), ([], ["bad", "good"]))
+
+    def test_unreadable_tree_is_not_deleted(self):
+        calls, remaining, _ = self.run_loop(0, 100, find="exit 1")
         self.assertEqual((calls, remaining), ([], ["bad", "good"]))
 
     def test_failed_check_keeps_data(self):

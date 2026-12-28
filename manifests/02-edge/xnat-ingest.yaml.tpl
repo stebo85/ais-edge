@@ -33,11 +33,19 @@ data:
 
     mkdir -p "${build_root}" /data/staging/__invalid__
 
+    # Sessions that cannot be routed are kept for inspection, never deleted.
+    route_or_preserve() {
+      python3 /opt/ais-edge-sort-wrapper/route-staged-sessions.py \
+        "${sort_output}" /data/staging && return 0
+      kept="/data/staging/__invalid__/routing-failed.$(date -u +%Y%m%dT%H%M%SZ)"
+      echo "routing failed; keeping its output in ${kept}" >&2
+      mv "${sort_output}" "${kept}"
+    }
+
     while true; do
       start_ts=$(date +%s)
       if [ -d "${sort_output}" ]; then
-        python3 /opt/ais-edge-sort-wrapper/route-staged-sessions.py \
-          "${sort_output}" /data/staging || true
+        route_or_preserve
       fi
       rm -rf "${sort_output}"
       mkdir -p "${sort_output}"
@@ -49,14 +57,10 @@ data:
       python3 /opt/ais-edge-sort-wrapper/auto-label-studies.py "$@" || \
         echo "auto-label pre-pass failed; continuing with already-ready studies only" >&2
 
-      if xnat-ingest sort "${sort_output}" "$@"; then
-        python3 /opt/ais-edge-sort-wrapper/route-staged-sessions.py \
-          "${sort_output}" /data/staging
-      else
+      if ! xnat-ingest sort "${sort_output}" "$@"; then
         echo "xnat-ingest sort failed; routing complete sessions and quarantining incomplete output" >&2
-        python3 /opt/ais-edge-sort-wrapper/route-staged-sessions.py \
-          "${sort_output}" /data/staging || true
       fi
+      route_or_preserve
 
       elapsed=$(( $(date +%s) - start_ts ))
       sleep_for=$(( loop_seconds - elapsed ))
@@ -395,7 +399,7 @@ data:
 
             # A full quiet period has elapsed with a changed snapshot. Remove
             # skip first so xnat-ingest no longer excludes the study, then add
-            # ready. The normal staging/upload path merges into the existing
+            # ready. The central upload path merges the batch into the existing
             # XNAT session and performs its path/checksum completeness checks.
             remove_label(study_id, skip_label)
             set_label(study_id, ready_label)
@@ -568,22 +572,40 @@ data:
         payload.update(fields)
         print(json.dumps(payload), flush=True)
 
-    def merge_dir(src, dest):
-        dest.mkdir(parents=True, exist_ok=True)
-        for child in src.iterdir():
-            target = dest / child.name
-            if child.is_dir() and target.exists():
-                merge_dir(child, target)
-            elif target.exists():
-                log(
-                    "route_conflict",
-                    source=str(child),
-                    target=str(target),
-                    message="target exists; leaving existing file in place",
-                )
-            else:
-                shutil.move(str(child), str(target))
-        shutil.rmtree(src)
+    queue_dir = publish_dir / "__queued__"
+
+    def publish(session_dir, target_name):
+        """Hand a complete batch to the uploader with a single rename.
+
+        Batches are never merged here: a merge can race with the uploader, and
+        cannot combine two manifests. A batch whose session is still staged
+        waits in the queue; the central side combines the batches in order.
+        """
+        target = publish_dir / target_name
+        queue = queue_dir / target_name
+        if not target.exists() and not queue.exists():
+            os.rename(session_dir, target)
+            return target
+        queue.mkdir(parents=True, exist_ok=True)
+        number = max((int(p.name) for p in queue.iterdir()), default=0) + 1
+        queued = queue / f"{number:06d}"
+        os.rename(session_dir, queued)
+        log("session_queued", source=session_dir.name, target=target_name,
+            message="an earlier batch of this session is still staged")
+        return queued
+
+    def release_queued():
+        """Stage the oldest waiting batch of each session that has been taken."""
+        if not queue_dir.is_dir():
+            return
+        for queue in sorted(queue_dir.iterdir()):
+            batches = sorted(queue.iterdir())
+            target = publish_dir / queue.name
+            if batches and not target.exists():
+                os.rename(batches.pop(0), target)
+                log("queued_session_staged", target=queue.name)
+            if not batches:
+                queue.rmdir()
 
     def invalid_dest(session_name):
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -619,6 +641,8 @@ data:
         if len(parts) == 3 and parts[2]:
             return parts[2]
         return "UNKNOWN"
+
+    release_queued()
 
     for session_dir in sorted(p for p in build_dir.iterdir() if p.is_dir()):
         if session_dir.name.startswith("__"):
@@ -673,11 +697,7 @@ data:
                     message="field does not match subject@group/project",
                 )
 
-        target_dir = publish_dir / target_name
-        if target_dir.exists():
-            merge_dir(session_dir, target_dir)
-        else:
-            shutil.move(str(session_dir), str(target_dir))
+        publish(session_dir, target_name)
 
         if not routed:
             log("session_published", source=session_dir.name, target=target_name)
@@ -1477,11 +1497,10 @@ spec:
               }
               publish_health_loop &
 
-              # The sorter merges late files into a staged session of the same
-              # name. Uploading and then deleting that directory would also
-              # delete files that arrived during the upload. So each batch is
-              # first moved aside, which freezes it: later files form a new
-              # batch. A batch left here by a restart is simply resumed.
+              # Each staged session is one complete batch, placed by a single
+              # rename. Moving it aside, also by rename, lets the sorter stage
+              # the next batch of the same session without touching this one.
+              # A batch left here by a restart is simply resumed.
               UPLOADING=/data/staging/__uploading__
               mkdir -p "$UPLOADING"
               # Uploaded batches whose deletion a restart interrupted
@@ -1494,20 +1513,33 @@ spec:
                   case "$session_name" in __*__|"*") continue ;; esac
                   # One batch per session at a time
                   [ -e "${UPLOADING}/${session_name}" ] && continue
-                  # A merge touches directories as it goes; let it settle
-                  recent=$(find "$staged_dir" -type d -mmin -2) || continue
-                  [ -z "$recent" ] || continue
+                  rm -f "${UPLOADING}/.started-${session_name}"
                   mv "${staged_dir%/}" "${UPLOADING}/${session_name}" \
                     || jlog claim_failed "$session_name" "could not move the session aside; will retry"
                 done
               }
 
-              # 0: the previous batch still awaits central promotion, 1: it does
-              # not, 2: unknown. rclone exits 3 when the prefix does not exist.
-              previous_batch_waiting() {
-                listing=$(rclone lsf "$1" --retries 1 --low-level-retries 1)
-                case $? in 0) ;; 3) return 1 ;; *) return 2 ;; esac
-                printf '%s\n' "$listing" | grep -qxF .upload_complete
+              # Succeeds when it is safe to write to the session's incoming prefix.
+              # The central side moves or deletes a finished batch file by file,
+              # so a new batch may start only once the prefix has been empty for
+              # a minute. After that the prefix belongs to this batch, and what
+              # a failed attempt left there may be completed.
+              # Returns 1 to wait, 2 if the remote state is unknown.
+              prefix_ready() {
+                started="${UPLOADING}/.started-$1"
+                seen_empty="${BACKOFF_DIR}/.empty-$1"
+                listing=$(rclone lsf -R --files-only "$2" --retries 1 --low-level-retries 1) || return 2
+                if [ -e "$started" ]; then
+                  # Published, but the reply was lost
+                  printf '%s\n' "$listing" | grep -qxF .upload_complete && return 1
+                  return 0
+                fi
+                if [ -n "$listing" ]; then rm -f "$seen_empty"; return 1; fi
+                now=$(date +%s)
+                [ -e "$seen_empty" ] || echo "$now" > "$seen_empty"
+                [ $((now - $(cat "$seen_empty"))) -ge 60 ] || return 3
+                : > "$started" || return 2
+                rm -f "$seen_empty"
               }
 
               while true; do
@@ -1521,21 +1553,24 @@ spec:
 
                   incoming_target="edge:${S3_BUCKET}/incoming/${EDGE_NAME}/${session_name}/"
 
-                  # Never write into a batch the central side has yet to move.
-                  previous_batch_waiting "$incoming_target"
+                  prefix_ready "$session_name" "$incoming_target"
                   case $? in
-                    0) jlog upload_waiting "$session_name" "previous batch is not promoted yet"
-                       echo "$fails $(( $(date +%s) + 300 ))" > "${BACKOFF_DIR}/${session_name}"
+                    0) ;;
+                    1) jlog upload_waiting "$session_name" "an earlier batch is still in incoming/"
+                       echo "$fails $(( $(date +%s) + 120 ))" > "${BACKOFF_DIR}/${session_name}"
                        continue ;;
-                    2) jlog upload_skipped "$session_name" "S3 endpoint probe failed — preserving staged data for next retry"
+                    3) continue ;;
+                    *) jlog upload_skipped "$session_name" "S3 endpoint probe failed — preserving staged data for next retry"
                        continue ;;
                   esac
 
                   # rclone skips sockets, pipes and devices without an error, and
                   # they would then be deleted. Broken links are caught here too.
-                  unsupported=$(find -L "$session_dir" ! -type f ! -type d | head -n 1)
+                  # If the tree cannot be read completely, keep it as well.
+                  unsupported=$(find -L "$session_dir" ! -type f ! -type d) \
+                    || unsupported="unreadable entry ${unsupported}"
                   if [ -n "$unsupported" ]; then
-                    jlog upload_failed "$session_name" "session contains an unsupported file or broken link; preserving staged data"
+                    jlog upload_failed "$session_name" "session contains an unsupported or unreadable file or a broken link; preserving staged data"
                     echo "unsupported entry: $unsupported" >&2
                     backoff_after_failure "$session_name"
                     continue
@@ -1589,6 +1624,7 @@ spec:
                         ",\"bytes\":${bytes:-0},\"files\":${files:-0},\"dicoms\":${dicoms:-0},\"duration_s\":${duration}"
                       # Rename first: a half-deleted batch must never be resumed
                       mv "${session_dir%/}" "${UPLOADING}/.done-${session_name}" \
+                        && rm -f "${UPLOADING}/.started-${session_name}" \
                         && rm -rf "${UPLOADING}/.done-${session_name}"
                       rm -f "${BACKOFF_DIR}/${session_name}"
                     else
