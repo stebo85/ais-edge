@@ -66,6 +66,8 @@ purpose, for example by refacing. To resolve a conflict:
      scan has both a `DICOM` and a `secondary` resource with that file, which can
      be different images. Open both. Decide per scan folder, not per file: all files
      of one staged folder belong to the same resource.
+     Then check every file of the held folder against that resource: one that is
+     missing there, or matches only the other resource, may not be listed.
   4. Look in the held session for another scan folder with the same scan ID (the
      number before the first dot) and the same file. If both files belong to the
      same `xnat` path, decide which is right and remove the other. If they belong to
