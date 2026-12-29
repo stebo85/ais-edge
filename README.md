@@ -401,9 +401,9 @@ rm kubeconfig-edge-uqcai join-token-edge-uqcai
 | Component | Version | Notes |
 |-----------|---------|-------|
 | Ubuntu | 22.04.5 LTS | Management and edge nodes |
-| k0s | v1.35.2+k0s.0 | Both management cluster and edge workers |
-| k0smotron | v1.10.4 (stable) | Installed via `kubectl apply` (not Helm). Uses built-in `spec.ingress` for SNI routing. |
-| cert-manager | latest | Issues `ais-edge-ca` (10y root) + per-service server certs (1y, auto-renew) |
+| k0s | v1.35.12+k0s.0 | Both management cluster and edge workers |
+| k0smotron | v1.10.12 | Installed via `kubectl apply` (not Helm). Uses built-in `spec.ingress` for SNI routing. |
+| cert-manager | v1.21.4 | Issues `ais-edge-ca` (10y root) + per-service server certs (1y, auto-renew) |
 | nginx-ingress | latest (helm) | hostNetwork :443. SSL passthrough enabled (k0s API + konnectivity); TLS termination for SeaweedFS. |
 | SeaweedFS | 3.99 | `chrislusf/seaweedfs:3.99` (last 3.x stable, avoids 4.18/4.19 filer memory regression — issue #9035). ClusterIP only; external access via Ingress. |
 | rclone | 1.76.1 | `rclone/rclone`, pinned by digest — S3 client used by the edge s3-uploader. Trusts `ais-edge-ca` via the mounted ca-bundle Secret. |

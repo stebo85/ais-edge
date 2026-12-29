@@ -10,7 +10,7 @@ echo "=== 02: Installing cert-manager + k0smotron ==="
 # The upstream "stable" install manifest currently serves v1beta1 CRDs but
 # may point at a newer controller image that watches v1beta2. Pin the
 # controller image to the repo-tested release unless explicitly overridden.
-K0SMOTRON_IMAGE="${K0SMOTRON_IMAGE:-quay.io/k0sproject/k0smotron:v1.10.4}"
+K0SMOTRON_IMAGE="${K0SMOTRON_IMAGE:-quay.io/k0sproject/k0smotron:v1.10.12}"
 
 # Helper: wait until at least one pod matching a label exists in a namespace,
 # then wait until they are all Ready. The "wait for at least one pod first"
@@ -47,7 +47,7 @@ wait_pods_ready() {
 # cert-manager
 if ! kubectl get namespace cert-manager &>/dev/null; then
     echo "Installing cert-manager..."
-    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/latest/download/cert-manager.yaml
+    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.4/cert-manager.yaml
     wait_pods_ready cert-manager
 else
     echo "cert-manager: already installed"
