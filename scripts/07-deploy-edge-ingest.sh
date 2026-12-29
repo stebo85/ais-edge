@@ -101,12 +101,14 @@ fi
 # would upload and delete internal directories it does not know. Stop both
 # before changing either; the apply below starts them again.
 for d in xnat-ingest-sort s3-uploader; do
-    if KUBECONFIG="$EDGE_KC" kubectl get deploy "$d" -n xnat-ingest &>/dev/null; then
+    found=$(KUBECONFIG="$EDGE_KC" kubectl get deploy "$d" -n xnat-ingest --ignore-not-found -o name)
+    if [ -n "$found" ]; then
         KUBECONFIG="$EDGE_KC" kubectl scale deploy "$d" -n xnat-ingest --replicas=0
     fi
 done
+echo "Waiting for the sorter to finish its current pass (up to an hour for large raw uploads)..."
 KUBECONFIG="$EDGE_KC" kubectl wait pod -n xnat-ingest -l 'component in (sort,s3-uploader)' \
-    --for=delete --timeout=120s
+    --for=delete --timeout=3660s
 
 # Deploy manifests — render_with_topology strips the {{#ONPREM_ONLY}}
 # hostAliases block when INSTALL_TOPOLOGY=cloud, leaving the pod with

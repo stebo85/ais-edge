@@ -42,7 +42,12 @@ data:
       mv "${sort_output}" "${kept}"
     }
 
-    while true; do
+    # Finish the current pass before stopping: an interrupted Samba pickup
+    # would leave its files in __samba_build__, outside the share.
+    stopping=0
+    trap 'stopping=1' TERM INT
+
+    while [ "${stopping}" = 0 ]; do
       start_ts=$(date +%s)
       if [ -d "${sort_output}" ]; then
         route_or_preserve
@@ -65,9 +70,13 @@ data:
       elapsed=$(( $(date +%s) - start_ts ))
       sleep_for=$(( loop_seconds - elapsed ))
       [ "${sleep_for}" -gt 0 ] || sleep_for=0
+      [ "${stopping}" = 0 ] || break
       echo "xnat-ingest sort loop took ${elapsed}s, sleeping ${sleep_for}s"
-      sleep "${sleep_for}"
+      # The trap can only interrupt a wait, not a foreground sleep
+      sleep "${sleep_for}" &
+      wait $! || true
     done
+    echo "xnat-ingest sort stopped after a complete pass"
   auto-label-studies.py: |
     import datetime
     import json
@@ -1092,6 +1101,20 @@ data:
         blocked_uploads = []
         failed_uploads = []
 
+        # Nothing is being staged yet, so a source found here was left by an
+        # interrupted pass. It may be the only copy: report it, never touch it.
+        for source_tmp in sorted(build_root.glob("source.*")):
+            message = f"interrupted pickup needs manual recovery: {source_tmp}"
+            log("samba_stage_interrupted", source=str(source_tmp), message=message)
+            failed_uploads.append(
+                {
+                    "group": build_root.name,
+                    "project": "interrupted",
+                    "subject": source_tmp.name,
+                    "message": message,
+                }
+            )
+
         for group_dir, project_dir, subject_dir in iter_subject_dirs() or []:
             snap = file_snapshot(subject_dir)
             if snap is None:
@@ -1214,6 +1237,8 @@ spec:
         app: xnat-ingest
         component: sort
     spec:
+      # Time to finish the current pass, which may copy a large raw upload
+      terminationGracePeriodSeconds: 3600
       {{#ONPREM_ONLY}}
       # Pod-level /etc/hosts so any in-pod tool can resolve the
       # management hostnames without external DNS. On cloud topology the
