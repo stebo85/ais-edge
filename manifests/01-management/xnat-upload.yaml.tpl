@@ -917,14 +917,13 @@ spec:
                       body.close()
 
               def content_differences(xnat_session, s3, staged_files):
-                  """List the XNAT files whose staged bytes differ, with every staged source.
+                  """List the staged files whose bytes differ from XNAT.
 
-                  Two scan directories with the same scan ID can hold the same XNAT file.
+                  Each entry names one staged file and every XNAT path it may belong
+                  to. Scan folders sharing a scan ID are compared independently.
                   """
-                  sources = {}
                   folders = {}
                   for resource_uri, relative, key in staged_files:
-                      sources.setdefault((resource_uri, relative), []).append(key)
                       folder = key[:-len(relative)]
                       folders.setdefault((resource_uri, folder), {})[relative] = key
 
@@ -959,7 +958,7 @@ spec:
                       for relative in different:
                           differences.append({
                               'xnat': [f'{uri}/files/{urllib.parse.quote(relative)}' for uri in candidates],
-                              'staged': sources[resource_uri, relative],
+                              'staged': files[relative],
                           })
                   return differences
 

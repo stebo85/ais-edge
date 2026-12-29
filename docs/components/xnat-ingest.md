@@ -62,15 +62,15 @@ purpose, for example by refacing. To resolve a conflict:
      newer correction could arrive while you work and be overwritten.
   2. Check that no newer version exists: look at the file now in XNAT, at other
      `conflicts/` folders, and in `incoming/` and `staged/` for the same session.
-  3. If an entry lists more than one `xnat` path, the scan has both a `DICOM` and a
-     `secondary` resource with that file. They can hold different images. Open
-     both and decide where each `staged` file of the entry belongs.
-  4. If an entry lists more than one `staged` file, two scan folders share a scan
-     ID. Files that belong to different resources are separate corrections: keep
-     both. Only if two files belong to the same `xnat` path, decide which is right
-     and remove the other from the held session.
-  5. Upload each remaining file over the `xnat` path it belongs to. Take it from the held folder:
-     the report's `staged/` paths no longer exist.
+  3. Each entry names one `staged` file. If it lists more than one `xnat` path, the
+     scan has both a `DICOM` and a `secondary` resource with that file, which can
+     be different images. Open both and decide which one the file belongs to.
+  4. Look in the held session for another scan folder with the same scan ID (the
+     number before the first dot) and the same file. If both files belong to the
+     same `xnat` path, decide which is right and remove the other. If they belong to
+     different resources, keep both.
+  5. Upload each remaining listed file over the `xnat` path it belongs to. Take it
+     from the held folder: the report's `staged/` paths no longer exist.
   6. If `staged/<session>/` does not exist, move the held folder there. Scale the
      deployment back to 1.
   7. Once the log shows the session archived, delete the `.differences.json`.

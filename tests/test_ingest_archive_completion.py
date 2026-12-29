@@ -208,7 +208,7 @@ class ArchiveCompletionTests(unittest.TestCase):
         (key, report), = reports.items()
         self.assertTrue(key.endswith('/p.s.v.differences.json'))
         self.assertEqual(report, [{'xnat': ['/data/experiments/v/scans/1/resources/FILES/files/a%20b.dat'],
-                                   'staged': ['staged/p.s.v/1.R/FILES/a b.dat']}])
+                                   'staged': 'staged/p.s.v/1.R/FILES/a b.dat'}])
 
     def test_identical_session_is_archived_or_discarded(self):
         big = bytes(range(256)) * 10000
@@ -236,14 +236,27 @@ class ArchiveCompletionTests(unittest.TestCase):
         self.assertEqual(operations, [])
         self.assertIn('do not match its files', log)
 
-    def test_two_scan_folders_with_one_scan_id_are_both_reported(self):
+    def test_two_scan_folders_with_one_scan_id_are_reported_independently(self):
         operations, reports, _ = self.run_archive(
             {'v': {'8.A/DICOM/a.dcm': b'old', '8.B/DICOM/a.dcm': b'new'}},
             {'v': {'8/DICOM/a.dcm': b'old'}})
         self.assert_held(operations, 'v')
         (report,), = reports.values()
-        self.assertEqual(report['staged'],
-                         ['staged/p.s.v/8.A/DICOM/a.dcm', 'staged/p.s.v/8.B/DICOM/a.dcm'])
+        self.assertEqual(report['staged'], 'staged/p.s.v/8.B/DICOM/a.dcm')
+
+    def test_each_folder_lists_only_the_resources_it_can_belong_to(self):
+        # Folder A (a, b) can only be DICOM. Folder B (a) can be either.
+        base = '/data/experiments/v/scans/1/resources/'
+        stored = {'v': {'1/DICOM/a': b'old', '1/DICOM/b': b'b', '1/secondary/a': b'sec'}}
+        in_a = {'xnat': [base + 'DICOM/files/a'], 'staged': 'staged/p.s.v/1.A/DICOM/a'}
+        in_b = {'xnat': [base + 'DICOM/files/a', base + 'secondary/files/a'],
+                'staged': 'staged/p.s.v/1.B/DICOM/a'}
+        for b, expected in ((b'sec', [in_a]), (b'new', [in_a, in_b])):
+            with self.subTest(b=b):
+                operations, reports, _ = self.run_archive(
+                    {'v': {'1.A/DICOM/a': b'cor', '1.A/DICOM/b': b'b', '1.B/DICOM/a': b}}, stored)
+                self.assert_held(operations, 'v')
+                self.assertEqual(list(reports.values()), [expected])
 
     def test_unreadable_second_source_keeps_the_session_staged(self):
         operations, reports, log = self.run_archive(
@@ -290,7 +303,7 @@ class ArchiveCompletionTests(unittest.TestCase):
         _, reports, _ = self.run_archive({'v': staged}, {'v': {**stored, '1/secondary/a.dcm': b'old'}})
         (report,), = reports.values()
         self.assertEqual(len(report['xnat']), 2)
-        self.assertEqual(report['staged'], ['staged/p.s.v/1.A/DICOM/a.dcm'])
+        self.assertEqual(report['staged'], 'staged/p.s.v/1.A/DICOM/a.dcm')
 
     def test_unrelated_file_does_not_redirect_a_shared_scan_id(self):
         # a is stored as DICOM and b as secondary; secondary/a is another image.
