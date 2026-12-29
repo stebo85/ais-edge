@@ -38,6 +38,11 @@ metadata:
     component: upload
 spec:
   replicas: 1
+  # Two pods must never promote and archive the same sessions at once. The
+  # token refresh restarts this deployment every 12 hours.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       app: xnat-ingest
@@ -217,7 +222,7 @@ spec:
               exact_patch(
                   remotes_path,
                   """        return None\n    logger.debug(\n        "Creating resource %s in %s",\n        resource_name,\n        resource.scan.path,\n    )""",
-                  """        remote_sizes = get_xnat_file_sizes(xresource)\n        local_sizes = calculate_file_sizes(resource.fileset)\n        complete_without_checksums = (\n            bool(checksums)\n            and not any(checksums.values())\n            and remote_sizes == local_sizes\n        )\n        if checksums == resource.checksums or complete_without_checksums:\n            if complete_without_checksums:\n                logger.info(\n                    "Treating %s in %s as complete from matching paths and sizes "\n                    "because XNAT checksums are disabled",\n                    resource_name,\n                    resource.scan.path,\n                )\n            return None\n        logger.warning(\n            "Resuming incomplete resource %s in %s",\n            resource_name,\n            resource.scan.path,\n        )\n        return xresource\n    logger.debug(\n        "Creating resource %s in %s",\n        resource_name,\n        resource.scan.path,\n    )""",
+                  """        remote_sizes = get_xnat_file_sizes(xresource)\n        local_sizes = calculate_file_sizes(resource.fileset)\n        complete_without_checksums = (\n            bool(checksums)\n            and not any(checksums.values())\n            and bool(local_sizes)\n            and local_sizes.items() <= remote_sizes.items()\n        )\n        if checksums == resource.checksums or complete_without_checksums:\n            if complete_without_checksums:\n                logger.info(\n                    "Treating %s in %s as complete from matching paths and sizes "\n                    "because XNAT checksums are disabled",\n                    resource_name,\n                    resource.scan.path,\n                )\n            return None\n        logger.warning(\n            "Resuming incomplete resource %s in %s",\n            resource_name,\n            resource.scan.path,\n        )\n        return xresource\n    logger.debug(\n        "Creating resource %s in %s",\n        resource_name,\n        resource.scan.path,\n    )""",
                   "partial-resource resume fix",
               )
               exact_patch(
@@ -800,21 +805,10 @@ spec:
                   count = 0
                   for obj in objects:
                       rel_parts = obj["Key"][len(prefix):].split("/")
-                      if not rel_parts or rel_parts[-1] in {"", "MANIFEST.json", "METADATA.yaml"}:
+                      if rel_parts[-1] in {"", "MANIFEST.json"} or rel_parts == ["METADATA.yaml"]:
                           continue
                       count += 1
                   return count
-
-              def xnat_session_file_count(xsession):
-                  response = xsession.xnat_session.get(
-                      f"/data/experiments/{xsession.id}/scans/ALL/files?format=json",
-                      accepted_status=(200, 404),
-                  )
-                  if response.status_code == 404:
-                      return 0
-                  payload = response.json()
-                  rows = payload.get("ResultSet", {}).get("Result", [])
-                  return len(rows)
 
               def xnat_session_matches_staged_files(xsession, objects, prefix):
                   """Match staged files to XNAT files by path and size.
@@ -826,7 +820,7 @@ spec:
                   staged_files = []
                   for obj in objects:
                       parts = obj['Key'][len(prefix):].split('/')
-                      if parts[-1] in {'', 'MANIFEST.json', 'METADATA.yaml'}:
+                      if parts[-1] in {'', 'MANIFEST.json'} or parts == ['METADATA.yaml']:
                           continue
                       if len(parts) >= 3 and '.' in parts[0]:
                           scan_id = parts[0].split('.', 1)[0]
@@ -880,30 +874,28 @@ spec:
                       for uri, relative, key in staged_files
                   ]
 
-              def stored_file_paths(xnat_session, resource_uri, relatives):
+              def stored_file_paths(xnat_session, resource_uri):
                   """Map each path in an XNAT resource to its file in the archive."""
-                  response = xnat_session.get(
-                      resource_uri + '/files?format=json&locator=absolutePath'
-                  )
-                  paths = {
-                      row['absolutePath']
-                      for row in response.json()['ResultSet']['Result']
+                  def rows(query):
+                      response = xnat_session.get(f'{resource_uri}/files?format=json{query}')
+                      return response.json()['ResultSet']['Result']
+
+                  names = {
+                      urllib.parse.unquote(row['URI'].split('/files/', 1)[-1]) for row in rows('')
                   }
-                  # The resource directory is the one below which every expected path
-                  # exists. A nested copy of the same tree can also qualify, but the
-                  # resource directory itself is always the shortest.
-                  first = relatives[0]
-                  roots = [
-                      path[:-len(first)] for path in paths
-                      if path.endswith('/' + first)
-                      and all(path[:-len(first)] + other in paths for other in relatives)
-                  ]
-                  if not roots:
-                      raise RuntimeError(f'no archive directory holds the files of {resource_uri}')
-                  root = min(roots, key=len)
+                  paths = {row['absolutePath'] for row in rows('&locator=absolutePath')}
+                  # XNAT does not say which path belongs to which name. Accept a resource
+                  # directory only if it explains both listings completely.
+                  name = min(names)
+                  for path in paths:
+                      root = path[:-len(name)]
+                      if path.endswith('/' + name) and paths == {root + other for other in names}:
+                          break
+                  else:
+                      raise RuntimeError(f'archive paths of {resource_uri} do not match its files')
                   if not root.startswith(xnat_archive + '/') or '..' in root.split('/'):
                       raise RuntimeError(f'{resource_uri} is outside {xnat_archive}: {root}')
-                  return {relative: root + relative for relative in relatives}
+                  return {name: root + name for name in names}
 
               def same_content(s3, key, path):
                   body = s3.get_object(Bucket=bucket, Key=key)['Body']
@@ -917,24 +909,25 @@ spec:
                       body.close()
 
               def content_differences(xnat_session, s3, staged_files):
-                  """List the files whose staged bytes differ from those in XNAT."""
+                  """List the XNAT files whose staged bytes differ, with every staged source.
+
+                  Two scan directories with the same scan ID can hold the same XNAT file.
+                  """
                   resources = {}
                   for resource_uri, relative, key in staged_files:
-                      resources.setdefault(resource_uri, []).append((relative, key))
+                      resources.setdefault(resource_uri, {}).setdefault(relative, []).append(key)
                   differences = []
                   for resource_uri, files in resources.items():
-                      paths = stored_file_paths(
-                          xnat_session, resource_uri, [relative for relative, _key in files]
-                      )
-                      for relative, key in files:
-                          if not same_content(s3, key, paths[relative]):
+                      paths = stored_file_paths(xnat_session, resource_uri)
+                      for relative, keys in files.items():
+                          if not all(same_content(s3, key, paths[relative]) for key in keys):
                               differences.append({
-                                  'staged': key,
                                   'xnat': f'{resource_uri}/files/{urllib.parse.quote(relative)}',
+                                  'staged': keys,
                               })
                   return differences
 
-              def staged_session_uploaded_with_files(connection, session_name, expected_count, objects, prefix):
+              def staged_session_uploaded_with_files(connection, session_name, objects, prefix):
                   project, _subject, _visit, xnat_session_id = session_ids(session_name)
                   try:
                       xproject = connection.projects[project]
@@ -945,14 +938,6 @@ spec:
                       xsession = xproject.experiments[xnat_session_id]
                   except KeyError:
                       print(f"archive skip staged/{session_name}/: session {xnat_session_id!r} does not exist on XNAT")
-                      return []
-
-                  actual_count = xnat_session_file_count(xsession)
-                  if actual_count < expected_count:
-                      print(
-                          f"archive skip staged/{session_name}/: XNAT session file count "
-                          f"is incomplete ({actual_count}/{expected_count})"
-                      )
                       return []
 
                   return xnat_session_matches_staged_files(xsession, objects, prefix)
@@ -988,8 +973,7 @@ spec:
                               continue
 
                           session_name = prefix.removeprefix("staged/").rstrip("/")
-                          expected_count = expected_staged_file_count(objects, prefix)
-                          if not expected_count:
+                          if not expected_staged_file_count(objects, prefix):
                               print(f"archive skip {prefix}: no staged resource files found")
                               continue
 
@@ -997,7 +981,6 @@ spec:
                               staged_files = staged_session_uploaded_with_files(
                                   connection,
                                   session_name,
-                                  expected_count,
                                   objects,
                                   prefix,
                               )
@@ -1017,20 +1000,24 @@ spec:
                           source_path = f"{bucket_path}/{prefix.rstrip('/')}"
                           if differences:
                               # Never overwrite XNAT here: its copy may have been
-                              # changed on purpose. Nothing expires conflicts/.
+                              # changed on purpose. Nothing expires conflicts/. Move
+                              # first: the directory alone marks the session as held.
                               held = f"conflicts/{stamp}/{session_name}"
-                              s3.put_object(
-                                  Bucket=bucket,
-                                  Key=f"{held}.differences.json",
-                                  Body=json.dumps(differences, indent=2).encode(),
-                                  ContentType="application/json",
-                              )
-                              filer_move(source_path, f"{bucket_path}/{held}")
-                              print(
-                                  f"content conflict {prefix}: {len(differences)} of "
-                                  f"{len(staged_files)} files differ from XNAT at the "
-                                  f"same size; XNAT unchanged, session held in {held}/"
-                              )
+                              try:
+                                  filer_move(source_path, f"{bucket_path}/{held}")
+                                  print(
+                                      f"content conflict {prefix}: {len(differences)} files "
+                                      f"differ from XNAT at the same size; XNAT unchanged, "
+                                      f"session held in {held}/: {differences[:3]}"
+                                  )
+                                  s3.put_object(
+                                      Bucket=bucket,
+                                      Key=f"{held}.differences.json",
+                                      Body=json.dumps(differences, indent=2).encode(),
+                                      ContentType="application/json",
+                                  )
+                              except Exception as exc:
+                                  print(f"content conflict {prefix}: could not finish holding it: {exc}")
                               continue
 
                           marker = session_backup_marker(session_name)
@@ -1142,6 +1129,7 @@ spec:
             - name: object-store
               mountPath: /object-store
               readOnly: true
+              mountPropagation: HostToContainer
             # Stored files are compared with staged ones before archiving.
             # Backed-up files are links into /data/xnat/object-store.
             - name: xnat-archive
@@ -1150,6 +1138,7 @@ spec:
             - name: object-store
               mountPath: /data/xnat/object-store
               readOnly: true
+              mountPropagation: HostToContainer
       volumes:
         - name: xnat-archive
           hostPath:

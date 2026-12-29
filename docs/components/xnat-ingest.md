@@ -55,13 +55,28 @@ XNAT archive.
 XNAT is never overwritten automatically because its copy may have been changed on
 purpose, for example by refacing. To resolve a conflict:
 
-- **Keep XNAT's version:** delete the held session and its `.differences.json`.
-- **Use the correction:** upload each listed file over its `xnat` path. Then move
-  the held folder back to `staged/<session>/`, provided that folder does not
-  exist. The next pass verifies and archives it. Delete the `.differences.json`.
+- **Keep XNAT's version:** delete the held session folder, then its
+  `.differences.json`.
+- **Use the correction:**
+  1. Check that no newer version exists: look at the file now in XNAT, at other
+     `conflicts/` folders, and in `incoming/` and `staged/` for the same session.
+  2. If an entry lists more than one `staged` file, two scan folders share a scan
+     ID. Decide which file is right and remove the others from the held session.
+  3. Upload each listed file over its `xnat` path.
+  4. Scale `xnat-ingest-upload` to 0. If `staged/<session>/` does not exist, move
+     the held folder there. Scale back to 1.
+  5. Once the log shows the session archived, delete the `.differences.json`.
 
-A resource that also has missing or differently sized files is uploaded again as
-a whole, which replaces all of its staged files in XNAT, same-size ones included.
+Limits:
+
+- When a resource has missing or differently sized files and XNAT holds no other
+  files in it, the whole resource is uploaded again. That replaces its same-size
+  files in XNAT too.
+- When XNAT holds files the staged resource lacks *and* the staged resource brings
+  new or differently sized ones, `xnat-ingest` fails with a `KeyError` and the
+  session stays in `staged/`.
+- While a session waits in `staged/`, a newer batch replaces its files of the same
+  name. The newest correction wins.
 
 ## Where it runs
 

@@ -1,11 +1,16 @@
 import ast
+import contextlib
+import datetime
 import io
+import json
 from pathlib import Path
 import tempfile
 import textwrap
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import urllib.parse
+import urllib.request
 
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'manifests/01-management/xnat-upload.yaml.tpl'
@@ -18,15 +23,12 @@ class ArchiveCompletionTests(unittest.TestCase):
         block = TEMPLATE.read_text().split('              archive_uploaded_sessions() {', 1)[1]
         block = block.split("<<'PY'\n", 1)[1].split('\n              PY', 1)[0]
         tree = ast.parse(textwrap.dedent(block))
-        wanted = {'xnat_session_matches_staged_files', 'stored_file_paths',
-                  'same_content', 'content_differences'}
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in wanted]
-        self.assertEqual({node.name for node in functions}, wanted)
-        self.code = namespace = {'urllib': urllib, 'bucket': 'b'}
-        exec(compile(ast.Module(body=functions, type_ignores=[]), str(TEMPLATE), 'exec'), namespace)
+        fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name == 'xnat_session_matches_staged_files')
+        namespace = {'urllib': urllib}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(TEMPLATE), 'exec'), namespace)
         self.matches = namespace['xnat_session_matches_staged_files']
-        self.tree = tree
+        self.block = block
 
     def check_files(self, staged, remote, status=200):
         objects = [{'Key': self.prefix + key, 'Size': size} for key, size in staged.items()]
@@ -93,105 +95,170 @@ class ArchiveCompletionTests(unittest.TestCase):
         self.assertFalse(self.check_scan_resources(
             {'DICOM/a.dcm': 100}, {'secondary': {'a.dcm': 100}}))
 
-    def compare(self, stored, staged, extra_paths=()):
-        """stored and staged: path in the resource -> bytes."""
-        with tempfile.TemporaryDirectory() as archive:
-            self.code['xnat_archive'] = archive
-            root = Path(archive, 'P/arc001/S/SCANS/1/FILES')
-            for path, data in stored.items():
-                (root / path).parent.mkdir(parents=True, exist_ok=True)
-                (root / path).write_bytes(data)
-            rows = [{'absolutePath': str(root / path)} for path in stored]
-            rows += [{'absolutePath': path} for path in extra_paths]
-            session = SimpleNamespace(get=lambda uri: SimpleNamespace(
-                json=lambda: {'ResultSet': {'Result': rows}}))
-            s3 = SimpleNamespace(get_object=lambda Bucket, Key: {'Body': io.BytesIO(staged[Key])})
-            files = [('/r/1', path, path) for path in staged]
-            return [d['staged'] for d in self.code['content_differences'](session, s3, files)]
+    def run_archive(self, staged, stored, fail_move=(), backed_up=(), hide=()):
+        """Run the complete archive step for sessions in a fake XNAT and bucket.
 
-    def test_same_size_correction_is_found(self):
-        self.assertEqual(self.compare({'a.dat': b'old', 'b.dat': b'same'},
-                                      {'a.dat': b'new', 'b.dat': b'same'}), ['a.dat'])
-
-    def test_identical_content_and_older_files_are_accepted(self):
-        big = bytes(range(256)) * 10000
-        self.assertEqual(self.compare({'m/big.dat': big, 'empty': b'', 'older': b'x'},
-                                      {'m/big.dat': big, 'empty': b''}), [])
-
-    def test_difference_in_the_last_byte_is_found(self):
-        big = b'x' * (3 << 20)
-        self.assertEqual(self.compare({'a': big}, {'a': big[:-1] + b'y'}), ['a'])
-
-    def test_nested_file_of_the_same_name_is_not_compared(self):
-        self.assertEqual(self.compare({'sub/a.dat': b'two', 'a.dat': b'one'},
-                                      {'a.dat': b'one'}), [])
-        self.assertEqual(self.compare({'sub/a.dat': b'one', 'a.dat': b'two'},
-                                      {'a.dat': b'one'}), ['a.dat'])
-
-    def test_unknown_or_foreign_location_is_an_error(self):
-        with self.assertRaises(RuntimeError):
-            self.compare({'other': b'x'}, {'a.dat': b'x'})
-        with self.assertRaises(RuntimeError):
-            self.compare({}, {'a.dat': b'x'}, extra_paths=['/etc/a.dat'])
-
-    def run_main(self, difference=(), fail=None):
-        """Run main() for one staged session; return its filer and S3 writes."""
-        import datetime
-        import json
-        import os
+        staged: session -> {path: bytes}. stored: session -> {'<scan>/<resource>/<path>': bytes}.
+        hide: archive paths missing from the absolutePath listing.
+        Returns the filer operations, the report written and the log.
+        """
+        block = textwrap.dedent(self.block)
         old = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
-        writes = []
+        operations, reports = [], {}
+        with tempfile.TemporaryDirectory() as archive:
+            def disk(session, path):
+                scan, resource, rest = path.split('/', 2)
+                return Path(archive, 'P/arc001', session, 'SCANS', scan, resource, rest)
+            for session, files in stored.items():
+                for path, data in files.items():
+                    disk(session, path).parent.mkdir(parents=True, exist_ok=True)
+                    disk(session, path).write_bytes(data)
 
-        def differences(*_args):
-            if fail:
-                raise fail
-            return list(difference)
+            def xnat_get(uri, accepted_status=(200,)):
+                path, _, query = uri.partition('?')
+                _, _, _, session, _, scan, _, resource, _ = path.split('/')
+                prefix = f'{scan}/{resource}/'
+                names = [n for n in stored[session] if n.startswith(prefix)]
+                if 'absolutePath' in query:
+                    rows = [{'absolutePath': str(disk(session, n))} for n in names if n not in hide]
+                else:
+                    rows = [{'URI': '/x/files/' + urllib.parse.quote(n[len(prefix):]),
+                             'Size': str(len(stored[session][n]))} for n in names]
+                if not names:
+                    self.assertIn(404, accepted_status)
+                return SimpleNamespace(status_code=200 if names else 404,
+                                       json=lambda: {'ResultSet': {'Result': rows}})
 
-        class Connection:
-            def __enter__(self):
-                return self
+            class Experiments:
+                def __getitem__(self, label):
+                    visit = label.split('_')[-1]
+                    return SimpleNamespace(id=visit, xnat_session=connection)
 
-            def __exit__(self, *_args):
-                return False
+            connection = SimpleNamespace(
+                get=xnat_get, projects={'p': SimpleNamespace(experiments=Experiments())})
 
-        s3 = SimpleNamespace(
-            get_paginator=lambda _name: SimpleNamespace(
-                paginate=lambda **_kw: [{'CommonPrefixes': [{'Prefix': self.prefix}]}]),
-            put_object=lambda **kw: writes.append(('put', kw['Key'])))
-        env = {'XINGEST_HOST': 'h', 'XINGEST_USER': 'u', 'XINGEST_PASS': 'p'}
-        code = {
-            'datetime': datetime, 'json': json, 'wait_period': 300, 'bucket': 'b',
-            'bucket_path': '/buckets/b', 's3_client': lambda: s3,
-            'os': SimpleNamespace(environ=env, path=os.path),
-            'xnat': SimpleNamespace(connect=lambda *_a, **_kw: Connection()),
-            'list_objects': lambda _s3, _p: [{'Key': self.prefix + '1.R/FILES/a', 'Size': 1,
-                                             'LastModified': old}],
-            'expected_staged_file_count': lambda *_a: 1,
-            'staged_session_uploaded_with_files': lambda *_a: [('/r', 'a', 'k')],
-            'content_differences': differences,
-            # A marker newer than the staged data: an unchanged session is deleted.
-            'session_backup_marker': lambda _s: str(TEMPLATE),
-            'filer_delete': lambda path: writes.append(('delete', path)),
-            'filer_move': lambda a, b: writes.append(('move', a, b)),
-        }
-        main = next(n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
-        exec(compile(ast.Module(body=[main], type_ignores=[]), str(TEMPLATE), 'exec'), code)
-        code['main']()
-        return writes
+            @contextlib.contextmanager
+            def connect(*_args, **_kwargs):
+                yield connection
 
-    def test_conflicting_session_is_held_even_if_backed_up(self):
-        writes = self.run_main([{'staged': 'k', 'xnat': '/r/files/a'}])
-        self.assertEqual([w[0] for w in writes], ['put', 'move'])
-        report, (_, source, held) = writes[0][1], writes[1]
-        self.assertEqual(source, '/buckets/b/staged/p.s.v')
-        self.assertRegex(held, r'^/buckets/b/conflicts/\d{8}T\d{6}Z/p\.s\.v$')
-        self.assertEqual('/buckets/b/' + report, held + '.differences.json')
+            contents = {f'staged/p.s.{session}/{path}': data
+                        for session, files in staged.items() for path, data in files.items()}
 
-    def test_failed_comparison_keeps_the_session_staged(self):
-        self.assertEqual(self.run_main(fail=OSError('gone')), [])
+            def paginate(Bucket, Prefix, Delimiter=None):
+                if Delimiter:
+                    return [{'CommonPrefixes': [{'Prefix': f'staged/p.s.{s}/'} for s in staged]}]
+                return [{'Contents': [{'Key': k, 'Size': len(v), 'LastModified': old}
+                                      for k, v in contents.items() if k.startswith(Prefix)]}]
 
-    def test_identical_backed_up_session_is_still_discarded(self):
-        self.assertEqual(self.run_main(), [('delete', '/buckets/b/staged/p.s.v')])
+            s3 = SimpleNamespace(
+                get_paginator=lambda _name: SimpleNamespace(paginate=paginate),
+                get_object=lambda Bucket, Key: {'Body': io.BytesIO(contents[Key])},
+                put_object=lambda Bucket, Key, Body, ContentType: reports.update({Key: json.loads(Body)}))
+
+            def urlopen(request, timeout):
+                url = urllib.parse.urlparse(request.full_url)
+                source = urllib.parse.parse_qs(url.query).get('mv.from', [''])[0]
+                if source.rsplit('.', 1)[-1] in fail_move and source:
+                    raise OSError('filer down')
+                operations.append((request.get_method(), source, url.path))
+                return contextlib.nullcontext(SimpleNamespace(read=lambda: b'', status=204))
+
+            for session in backed_up:
+                marker = Path(archive, 'store/p', f's_{session}', '.backup_complete')
+                marker.parent.mkdir(parents=True)
+                marker.touch()
+            block = block.replace('"/data/xnat/archive"', repr(archive))
+            environ = {'S3_BUCKET': 'b', 'AWS_ENDPOINT_URL': 'e', 'S3_ACCESS_KEY': 'a',
+                       'S3_SECRET_KEY': 's', 'XINGEST_HOST': 'h', 'XINGEST_USER': 'u',
+                       'XINGEST_PASS': 'p', 'FILER_URL': 'http://filer',
+                       'OBJECT_STORE_SESSIONS': archive + '/store'}
+            modules = {'boto3': SimpleNamespace(client=lambda *_a, **_kw: s3),
+                       'xnat': SimpleNamespace(connect=connect)}
+            log = io.StringIO()
+            with mock.patch.dict('sys.modules', modules), mock.patch.dict('os.environ', environ), \
+                    mock.patch('sys.argv', ['-', '300']), \
+                    mock.patch('urllib.request.urlopen', urlopen), \
+                    contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                exec(compile(block, str(TEMPLATE), 'exec'), {'__name__': 'archive'})
+        return operations, reports, log.getvalue()
+
+    def assert_held(self, operations, session):
+        (method, source, target), = [o for o in operations if o[1].endswith('.' + session)]
+        self.assertEqual((method, source), ('POST', f'/buckets/b/staged/p.s.{session}'))
+        self.assertRegex(target, rf'^/buckets/b/conflicts/\d{{8}}T\d{{6}}Z/p\.s\.{session}$')
+
+    def test_same_size_correction_is_held_even_if_backed_up(self):
+        operations, reports, _ = self.run_archive(
+            {'v': {'1.R/FILES/a b.dat': b'new', '1.R/FILES/same': b'x', '1.R/FILES/MANIFEST.json': b'{}'}},
+            {'v': {'1/FILES/a b.dat': b'old', '1/FILES/same': b'x', '1/FILES/older': b'y'}},
+            backed_up=['v'])
+        self.assertEqual(len(operations), 1)
+        self.assert_held(operations, 'v')
+        (key, report), = reports.items()
+        self.assertTrue(key.endswith('/p.s.v.differences.json'))
+        self.assertEqual(report, [{'xnat': '/data/experiments/v/scans/1/resources/FILES/files/a%20b.dat',
+                                   'staged': ['staged/p.s.v/1.R/FILES/a b.dat']}])
+
+    def test_identical_session_is_archived_or_discarded(self):
+        big = bytes(range(256)) * 10000
+        staged = {'v': {'1.R/FILES/m/big': big, '1.R/FILES/empty': b'', '2.S/DICOM/a.dcm': b'd'}}
+        stored = {'v': {'1/FILES/m/big': big, '1/FILES/empty': b'', '2/secondary/a.dcm': b'd'}}
+        (operation,), reports, _ = self.run_archive(staged, stored)
+        self.assertRegex(operation[2], r'^/buckets/b/uploaded/\w+/p\.s\.v$')
+        (operation,), _, _ = self.run_archive(staged, stored, backed_up=['v'])
+        self.assertEqual(operation, ('DELETE', '', '/buckets/b/staged/p.s.v'))
+        self.assertEqual(reports, {})
+
+    def test_last_byte_and_secondary_differences_are_held(self):
+        big = b'x' * (3 << 20)
+        for staged, stored in (({'1.R/FILES/a': big[:-1] + b'y'}, {'1/FILES/a': big}),
+                               ({'1.R/DICOM/a.dcm': b'new'}, {'1/secondary/a.dcm': b'old'})):
+            with self.subTest(stored=list(stored)):
+                self.assert_held(self.run_archive({'v': staged}, {'v': stored})[0], 'v')
+
+    def test_nested_file_of_the_same_name_is_never_compared_instead(self):
+        stored = {'v': {'1/FILES/a': b'old', '1/FILES/sub/a': b'new'}}
+        self.assert_held(self.run_archive({'v': {'1.R/FILES/a': b'new'}}, stored)[0], 'v')
+        # The second listing lost the real file: refuse, do not compare sub/a.
+        operations, _, log = self.run_archive(
+            {'v': {'1.R/FILES/a': b'new'}}, stored, hide=['1/FILES/a'])
+        self.assertEqual(operations, [])
+        self.assertIn('do not match its files', log)
+
+    def test_two_scan_folders_with_one_scan_id_are_both_reported(self):
+        operations, reports, _ = self.run_archive(
+            {'v': {'8.A/DICOM/a.dcm': b'old', '8.B/DICOM/a.dcm': b'new'}},
+            {'v': {'8/DICOM/a.dcm': b'old'}})
+        self.assert_held(operations, 'v')
+        (report,), = reports.values()
+        self.assertEqual(report['staged'],
+                         ['staged/p.s.v/8.A/DICOM/a.dcm', 'staged/p.s.v/8.B/DICOM/a.dcm'])
+
+    def test_a_session_that_cannot_be_held_does_not_block_the_next(self):
+        operations, reports, log = self.run_archive(
+            {'v': {'1.R/FILES/a': b'new'}, 'w': {'1.R/FILES/a': b'ok'}},
+            {'v': {'1/FILES/a': b'old'}, 'w': {'1/FILES/a': b'ok'}}, fail_move=['v'])
+        self.assertEqual([o[1] for o in operations], ['/buckets/b/staged/p.s.w'])
+        self.assertEqual(reports, {})
+        self.assertIn('could not finish holding it', log)
+
+    def test_only_the_session_metadata_file_is_ignored(self):
+        operations, reports, _ = self.run_archive(
+            {'v': {'METADATA.yaml': b'?', '1.R/FILES/sub/METADATA.yaml': b'new', '1.R/FILES/a': b'x'}},
+            {'v': {'1/FILES/sub/METADATA.yaml': b'old', '1/FILES/a': b'x'}})
+        self.assert_held(operations, 'v')
+
+    def test_uploader_leaves_matching_files_alone(self):
+        """The startup patch may resume a resource only if a staged file is missing or differs."""
+        source = TEMPLATE.read_text()
+        start = source.index('complete_without_checksums = (')
+        code = source[start:source.index('\\n        if checksums', start)].replace('\\n', '\n')
+        for local, complete in (({'a': 1}, True), ({'a': 2}, False), ({'a': 1, 'new': 1}, False), ({}, False)):
+            with self.subTest(local=local):
+                scope = {'checksums': {'a': '', 'older': ''}, 'local_sizes': local,
+                         'remote_sizes': {'a': 1, 'older': 5}}
+                exec(code, scope)
+                self.assertEqual(scope['complete_without_checksums'], complete)
 
 
 if __name__ == '__main__':
