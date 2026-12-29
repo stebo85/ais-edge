@@ -58,14 +58,20 @@ purpose, for example by refacing. To resolve a conflict:
 - **Keep XNAT's version:** delete the held session folder, then its
   `.differences.json`.
 - **Use the correction:**
-  1. Check that no newer version exists: look at the file now in XNAT, at other
+  1. Scale `xnat-ingest-upload` to 0 and wait until its pod is gone. Otherwise a
+     newer correction could arrive while you work and be overwritten.
+  2. Check that no newer version exists: look at the file now in XNAT, at other
      `conflicts/` folders, and in `incoming/` and `staged/` for the same session.
-  2. If an entry lists more than one `staged` file, two scan folders share a scan
+  3. If an entry lists more than one `staged` file, two scan folders share a scan
      ID. Decide which file is right and remove the others from the held session.
-  3. Upload each listed file over its `xnat` path.
-  4. Scale `xnat-ingest-upload` to 0. If `staged/<session>/` does not exist, move
-     the held folder there. Scale back to 1.
-  5. Once the log shows the session archived, delete the `.differences.json`.
+  4. If an entry lists more than one `xnat` path, the scan has both a `DICOM` and a
+     `secondary` resource with that file. Open both: they can be different images.
+     Replace only the one the correction belongs to.
+  5. Upload each listed file over its `xnat` path. Take it from the held folder:
+     the report's `staged/` paths no longer exist.
+  6. If `staged/<session>/` does not exist, move the held folder there. Scale the
+     deployment back to 1.
+  7. Once the log shows the session archived, delete the `.differences.json`.
 
 Limits:
 

@@ -95,11 +95,12 @@ class ArchiveCompletionTests(unittest.TestCase):
         self.assertFalse(self.check_scan_resources(
             {'DICOM/a.dcm': 100}, {'secondary': {'a.dcm': 100}}))
 
-    def run_archive(self, staged, stored, fail_move=(), backed_up=(), hide=()):
+    def run_archive(self, staged, stored, fail_move=(), backed_up=(), hide=(), unreadable=()):
         """Run the complete archive step for sessions in a fake XNAT and bucket.
 
         staged: session -> {path: bytes}. stored: session -> {'<scan>/<resource>/<path>': bytes}.
         hide: archive paths missing from the absolutePath listing.
+        unreadable: staged keys that fail to download.
         Returns the filer operations, the report written and the log.
         """
         block = textwrap.dedent(self.block)
@@ -150,9 +151,14 @@ class ArchiveCompletionTests(unittest.TestCase):
                 return [{'Contents': [{'Key': k, 'Size': len(v), 'LastModified': old}
                                       for k, v in contents.items() if k.startswith(Prefix)]}]
 
+            def get_object(Bucket, Key):
+                if Key in unreadable:
+                    raise OSError('cannot read ' + Key)
+                return {'Body': io.BytesIO(contents[Key])}
+
             s3 = SimpleNamespace(
                 get_paginator=lambda _name: SimpleNamespace(paginate=paginate),
-                get_object=lambda Bucket, Key: {'Body': io.BytesIO(contents[Key])},
+                get_object=get_object,
                 put_object=lambda Bucket, Key, Body, ContentType: reports.update({Key: json.loads(Body)}))
 
             def urlopen(request, timeout):
@@ -196,7 +202,7 @@ class ArchiveCompletionTests(unittest.TestCase):
         self.assert_held(operations, 'v')
         (key, report), = reports.items()
         self.assertTrue(key.endswith('/p.s.v.differences.json'))
-        self.assertEqual(report, [{'xnat': '/data/experiments/v/scans/1/resources/FILES/files/a%20b.dat',
+        self.assertEqual(report, [{'xnat': ['/data/experiments/v/scans/1/resources/FILES/files/a%20b.dat'],
                                    'staged': ['staged/p.s.v/1.R/FILES/a b.dat']}])
 
     def test_identical_session_is_archived_or_discarded(self):
@@ -233,6 +239,30 @@ class ArchiveCompletionTests(unittest.TestCase):
         (report,), = reports.values()
         self.assertEqual(report['staged'],
                          ['staged/p.s.v/8.A/DICOM/a.dcm', 'staged/p.s.v/8.B/DICOM/a.dcm'])
+
+    def test_unreadable_second_source_keeps_the_session_staged(self):
+        operations, reports, log = self.run_archive(
+            {'v': {'8.A/DICOM/a.dcm': b'new', '8.B/DICOM/a.dcm': b'old'}},
+            {'v': {'8/DICOM/a.dcm': b'old'}}, unreadable=['staged/p.s.v/8.B/DICOM/a.dcm'])
+        self.assertEqual((operations, reports), ([], {}))
+        self.assertIn('uploaded check failed', log)
+
+    def test_dicom_stored_in_both_resources(self):
+        staged = {'v': {'1.R/DICOM/a.dcm': b'new', '1.R/DICOM/b.dcm': b'b'}}
+        # Already stored as secondary; the unrelated DICOM file is no conflict.
+        (operation,), reports, _ = self.run_archive(staged, {'v': {
+            '1/DICOM/a.dcm': b'img', '1/DICOM/b.dcm': b'b',
+            '1/secondary/a.dcm': b'new', '1/secondary/b.dcm': b'b'}})
+        self.assertIn('/uploaded/', operation[2])
+        self.assertEqual(reports, {})
+        # In neither: name both places, so that a person must choose.
+        operations, reports, _ = self.run_archive(staged, {'v': {
+            '1/DICOM/a.dcm': b'img', '1/DICOM/b.dcm': b'b',
+            '1/secondary/a.dcm': b'old', '1/secondary/b.dcm': b'b'}})
+        self.assert_held(operations, 'v')
+        (report,), = reports.values()
+        base = '/data/experiments/v/scans/1/resources/'
+        self.assertEqual(report['xnat'], [base + 'DICOM/files/a.dcm', base + 'secondary/files/a.dcm'])
 
     def test_a_session_that_cannot_be_held_does_not_block_the_next(self):
         operations, reports, log = self.run_archive(

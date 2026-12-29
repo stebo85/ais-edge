@@ -916,15 +916,41 @@ spec:
                   resources = {}
                   for resource_uri, relative, key in staged_files:
                       resources.setdefault(resource_uri, {}).setdefault(relative, []).append(key)
+
+                  def differing(resource_uri, files):
+                      paths = stored_file_paths(xnat_session, resource_uri)
+                      # Read every source, so that an unreadable one is never held unseen.
+                      return [
+                          relative for relative, keys in files.items()
+                          if not all([same_content(s3, key, paths[relative]) for key in keys])
+                      ]
+
                   differences = []
                   for resource_uri, files in resources.items():
-                      paths = stored_file_paths(xnat_session, resource_uri)
-                      for relative, keys in files.items():
-                          if not all(same_content(s3, key, paths[relative]) for key in keys):
-                              differences.append({
-                                  'xnat': f'{resource_uri}/files/{urllib.parse.quote(relative)}',
-                                  'staged': keys,
-                              })
+                      candidates = [resource_uri]
+                      different = differing(resource_uri, files)
+                      # The uploader stores some scan DICOMs as "secondary". If XNAT holds
+                      # these files in both resources, a match in either one is enough.
+                      parent, _, name = resource_uri.rpartition('/')
+                      if different and '/scans/' in parent and name.casefold() == 'dicom':
+                          other = parent + '/secondary'
+                          response = xnat_session.get(
+                              other + '/files?format=json', accepted_status=(200, 404)
+                          )
+                          rows = [] if response.status_code == 404 else (
+                              response.json()['ResultSet']['Result']
+                          )
+                          if files.keys() <= {
+                              urllib.parse.unquote(row['URI'].split('/files/', 1)[-1]) for row in rows
+                          }:
+                              candidates.append(other)
+                              also = differing(other, files)
+                              different = [r for r in files if r in different or r in also] if also else []
+                      for relative in different:
+                          differences.append({
+                              'xnat': [f'{uri}/files/{urllib.parse.quote(relative)}' for uri in candidates],
+                              'staged': files[relative],
+                          })
                   return differences
 
               def staged_session_uploaded_with_files(connection, session_name, objects, prefix):
