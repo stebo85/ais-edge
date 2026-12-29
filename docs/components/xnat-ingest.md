@@ -90,12 +90,6 @@ Limits:
 - `xnat-ingest` never uploads a file named `MANIFEST.json`. If raw data contains
   one below the top level, the session stays in `staged/` until that file is
   uploaded to XNAT by hand.
-- When a resource has missing or differently sized files and XNAT holds no other
-  files in it, the whole resource is uploaded again. That replaces its same-size
-  files in XNAT too.
-- When XNAT holds files the staged resource lacks *and* the staged resource brings
-  new or differently sized ones, `xnat-ingest` fails with a `KeyError` and the
-  session stays in `staged/`.
 - While a session waits in `staged/`, a newer batch replaces its files of the same
   name. The newest correction wins.
 
