@@ -64,7 +64,8 @@ purpose, for example by refacing. To resolve a conflict:
      `conflicts/` folders, and in `incoming/` and `staged/` for the same session.
   3. Each entry names one `staged` file. If it lists more than one `xnat` path, the
      scan has both a `DICOM` and a `secondary` resource with that file, which can
-     be different images. Open both and decide which one the file belongs to.
+     be different images. Open both. Decide per scan folder, not per file: all files
+     of one staged folder belong to the same resource.
   4. Look in the held session for another scan folder with the same scan ID (the
      number before the first dot) and the same file. If both files belong to the
      same `xnat` path, decide which is right and remove the other. If they belong to
@@ -74,6 +75,10 @@ purpose, for example by refacing. To resolve a conflict:
   6. If `staged/<session>/` does not exist, move the held folder there. Scale the
      deployment back to 1.
   7. Once the log shows the session archived, delete the `.differences.json`.
+
+  If the files of one folder really are split between `DICOM` and `secondary`, the
+  importer cannot confirm them and would hold the session again. Correct XNAT by
+  hand, check it, and delete the held session instead of moving it back.
 
 A `.differences.json` without a session folder is left over from an interrupted
 attempt and can be deleted.

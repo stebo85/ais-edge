@@ -813,7 +813,7 @@ spec:
               def xnat_session_matches_staged_files(xsession, objects, prefix):
                   """Match staged files to XNAT files by path and size.
 
-                  Returns (XNAT resource URI, path in the resource, staged key) for
+                  Returns (named XNAT resource URI, path in the resource, staged key) for
                   every file, or an empty list if any file is missing or differs.
                   """
                   expected_resources = {}
@@ -861,7 +861,6 @@ spec:
                       }
                       return [path for path, size in expected.items() if actual.get(path) != size]
 
-                  stored_as = {}
                   for target, expected in expected_resources.items():
                       resource_uri = target[0]
                       mismatched = resource_mismatches(resource_uri, expected)
@@ -871,26 +870,33 @@ spec:
                       parent, _, name = resource_uri.rpartition('/')
                       if mismatched and '/scans/' in parent and name.casefold() == 'dicom':
                           if not resource_mismatches(parent + '/secondary', expected):
-                              stored_as[target] = parent + '/secondary'
                               continue
                       if mismatched:
                           print(f'archive skip {prefix}: missing or size-mismatched XNAT files '
                                 f'in {resource_uri}: {mismatched[:3]}')
                           return []
                   return [
-                      (stored_as.get(target, target[0]), relative, key)
-                      for target, relative, key in staged_files
+                      (target[0], relative, key) for target, relative, key in staged_files
                   ]
 
               def stored_file_paths(xnat_session, resource_uri):
-                  """Map each path in an XNAT resource to its file in the archive."""
+                  """Map each path in an XNAT resource to its file in the archive.
+
+                  A resource that is absent or empty holds no files.
+                  """
                   def rows(query):
-                      response = xnat_session.get(f'{resource_uri}/files?format=json{query}')
+                      response = xnat_session.get(
+                          f'{resource_uri}/files?format=json{query}', accepted_status=(200, 404)
+                      )
+                      if response.status_code == 404:
+                          return []
                       return response.json()['ResultSet']['Result']
 
                   names = {
                       urllib.parse.unquote(row['URI'].split('/files/', 1)[-1]) for row in rows('')
                   }
+                  if not names:
+                      return {}
                   paths = {row['absolutePath'] for row in rows('&locator=absolutePath')}
                   # XNAT does not say which path belongs to which name. Accept a resource
                   # directory only if it explains both listings completely.
@@ -927,39 +933,40 @@ spec:
                       folder = key[:-len(relative)]
                       folders.setdefault((resource_uri, folder), {})[relative] = key
 
-                  def differing(resource_uri, files):
-                      paths = stored_file_paths(xnat_session, resource_uri)
-                      return [
-                          relative for relative, key in files.items()
-                          if not same_content(s3, key, paths[relative])
-                      ]
-
                   differences = []
                   for (resource_uri, _folder), files in folders.items():
+                      # The uploader stores some scan DICOMs as "secondary". One resource
+                      # must hold the complete folder; it does not matter which.
                       candidates = [resource_uri]
-                      different = differing(resource_uri, files)
-                      # The uploader stores some scan DICOMs as "secondary". If XNAT holds
-                      # these files in both resources, a match in either one is enough.
                       parent, _, name = resource_uri.rpartition('/')
-                      if different and '/scans/' in parent and name.casefold() == 'dicom':
-                          other = parent + '/secondary'
-                          response = xnat_session.get(
-                              other + '/files?format=json', accepted_status=(200, 404)
-                          )
-                          rows = [] if response.status_code == 404 else (
-                              response.json()['ResultSet']['Result']
-                          )
-                          if files.keys() <= {
-                              urllib.parse.unquote(row['URI'].split('/files/', 1)[-1]) for row in rows
-                          }:
-                              candidates.append(other)
-                              also = differing(other, files)
-                              different = [r for r in files if r in different or r in also] if also else []
-                      for relative in different:
-                          differences.append({
-                              'xnat': [f'{uri}/files/{urllib.parse.quote(relative)}' for uri in candidates],
-                              'staged': files[relative],
-                          })
+                      if '/scans/' in parent and name.casefold() == 'dicom':
+                          candidates.append(parent + '/secondary')
+                      stored = {}
+                      different = set()
+                      compared = False
+                      for candidate in candidates:
+                          paths = stored[candidate] = stored_file_paths(xnat_session, candidate)
+                          if not files.keys() <= paths.keys():
+                              continue
+                          compared = True
+                          changed = {
+                              relative for relative, key in files.items()
+                              if not same_content(s3, key, paths[relative])
+                          }
+                          if not changed:
+                              break
+                          different |= changed
+                      else:
+                          if not compared:
+                              raise RuntimeError(f'files of {resource_uri} are no longer in XNAT')
+                          for relative in sorted(different):
+                              differences.append({
+                                  'xnat': [
+                                      f'{uri}/files/{urllib.parse.quote(relative)}'
+                                      for uri in candidates if relative in stored[uri]
+                                  ],
+                                  'staged': files[relative],
+                              })
                   return differences
 
               def staged_session_uploaded_with_files(connection, session_name, objects, prefix):

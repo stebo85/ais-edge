@@ -80,7 +80,7 @@ class ArchiveCompletionTests(unittest.TestCase):
                 self.assertEqual(
                     self.check_scan_resources(
                         {'8.relB1/DICOM/a.dcm': 100}, {'secondary': {'a.dcm': 100}}, status),
-                    [('/data/experiments/XNAT_TEST/scans/8/resources/secondary',
+                    [('/data/experiments/XNAT_TEST/scans/8/resources/DICOM',
                       'a.dcm', self.prefix + '8.relB1/DICOM/a.dcm')])
 
     def test_secondary_must_hold_every_file_with_matching_size(self):
@@ -244,11 +244,25 @@ class ArchiveCompletionTests(unittest.TestCase):
         (report,), = reports.values()
         self.assertEqual(report['staged'], 'staged/p.s.v/8.B/DICOM/a.dcm')
 
-    def test_each_folder_lists_only_the_resources_it_can_belong_to(self):
-        # Folder A (a, b) can only be DICOM. Folder B (a) can be either.
+    def test_report_names_both_resources_whichever_one_is_damaged(self):
+        base = '/data/experiments/v/scans/1/resources/'
+        staged = {'v': {'1.R/DICOM/a': b'new', '1.R/DICOM/b': b'bbb'}}
+        for damaged, intact in (('DICOM', 'secondary'), ('secondary', 'DICOM')):
+            with self.subTest(damaged=damaged):
+                operations, reports, _ = self.run_archive(staged, {'v': {
+                    f'1/{damaged}/a': b'old', f'1/{damaged}/b': b'b',
+                    f'1/{intact}/a': b'img', f'1/{intact}/b': b'bbb'}})
+                self.assert_held(operations, 'v')
+                report, = reports.values()
+                self.assertEqual({e['staged'][-1]: e['xnat'] for e in report}, {
+                    'a': [base + 'DICOM/files/a', base + 'secondary/files/a'],
+                    'b': [base + 'DICOM/files/b', base + 'secondary/files/b']})
+
+    def test_each_differing_file_lists_every_resource_holding_its_name(self):
         base = '/data/experiments/v/scans/1/resources/'
         stored = {'v': {'1/DICOM/a': b'old', '1/DICOM/b': b'b', '1/secondary/a': b'sec'}}
-        in_a = {'xnat': [base + 'DICOM/files/a'], 'staged': 'staged/p.s.v/1.A/DICOM/a'}
+        in_a = {'xnat': [base + 'DICOM/files/a', base + 'secondary/files/a'],
+                'staged': 'staged/p.s.v/1.A/DICOM/a'}
         in_b = {'xnat': [base + 'DICOM/files/a', base + 'secondary/files/a'],
                 'staged': 'staged/p.s.v/1.B/DICOM/a'}
         for b, expected in ((b'sec', [in_a]), (b'new', [in_a, in_b])):
