@@ -65,8 +65,21 @@ KUBECONFIG=kubeconfig-edge-dev kubectl exec -n xnat-ingest \
 ## Upgrading and rolling back
 
 Stop both `xnat-ingest-sort` and `s3-uploader` before changing either; script 07
-does this. An uploader that does not know `__uploading__` and `__queued__` uploads
-and deletes them as if they were sessions, so empty both before going back.
+does this. The sorter finishes its current pass first, which can take a while for a
+large raw upload. Sorters deployed before this rule are killed after 30 seconds:
+when replacing one, first check that `/data/staging/__samba_build__` is empty.
+
+Going back to an older uploader is only safe once everything is drained. It
+uploads and deletes `__uploading__` and `__queued__` as if they were sessions, and
+its `rclone sync` deletes files of an earlier batch still waiting in `incoming/`.
+To drain:
+
+1. Pause new scans and Samba uploads. Keep the sorter and uploader running, because
+   only the sorter releases queued batches.
+2. When `__queued__` is empty, stop the sorter. Check `__queued__` again, since its
+   last pass may have added a batch; if so, start the sorter and repeat.
+3. Let the uploader empty the remaining sessions and `__uploading__`, then wait
+   until `incoming/<edge>/` is empty.
 
 When upgrading from an older uploader, `incoming/<edge>/` must hold no partial
 upload (a prefix without `.upload_complete`). The new uploader waits for such a

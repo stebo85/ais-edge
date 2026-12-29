@@ -35,6 +35,69 @@ pulls from SeaweedFS and pushes to XNAT.
 - **Two Secrets:**
   - `xnat-credentials` — server URL, username, password
   - `s3-credentials` — admin S3 access key/secret
+- **Read-only hostPaths** — the XNAT archive and its object store, at the paths
+  XNAT uses, to compare stored files with staged ones
+
+### Same-size corrections
+
+XNAT stores no checksums here, so `xnat-ingest` treats a resource as uploaded
+when its paths and sizes match. Before a staged session leaves `staged/`, the
+upload pod therefore compares every staged file byte by byte with the file in the
+XNAT archive.
+
+- **Identical:** the session is archived as usual.
+- **Different:** XNAT is left unchanged. The session moves to
+  `conflicts/<stamp>/<session>/`, with the differing files listed in
+  `conflicts/<stamp>/<session>.differences.json`. Nothing deletes these copies;
+  `platform-monitor` in ais-devstack reports them.
+- **Cannot be compared:** the session stays in `staged/` and is tried again.
+
+XNAT is never overwritten automatically because its copy may have been changed on
+purpose, for example by refacing. To resolve a conflict:
+
+- **Keep XNAT's version:** delete the held session folder, then its
+  `.differences.json`.
+- **Use the correction:**
+  1. Scale `xnat-ingest-upload` to 0 and wait until its pod is gone. Otherwise a
+     newer correction could arrive while you work and be overwritten.
+  2. Check that no newer version exists: look at the file now in XNAT, at other
+     `conflicts/` folders, and in `incoming/` and `staged/` for the same session.
+  3. Each entry names one `staged` file. If it lists more than one `xnat` path, the
+     scan has both a `DICOM` and a `secondary` resource with that file, which can
+     be different images. Open both. Decide per scan folder, not per file: all files
+     of one staged folder belong to the same resource.
+     Then check every file of the held folder against that resource: one that is
+     missing there, or matches only the other resource, may not be listed.
+  4. Look in the held session for another scan folder with the same scan ID (the
+     number before the first dot) and the same file. If both files belong to the
+     same `xnat` path, decide which is right and remove the other. If they belong to
+     different resources, keep both.
+  5. Upload each remaining listed file over the `xnat` path it belongs to. Take it
+     from the held folder: the report's `staged/` paths no longer exist.
+  6. If `staged/<session>/` does not exist, move the held folder there. Scale the
+     deployment back to 1.
+  7. Once the log shows the session archived, delete the `.differences.json`.
+
+  If the files of one folder really are split between `DICOM` and `secondary`, the
+  importer cannot confirm them and would hold the session again. Correct XNAT by
+  hand, check it, and delete the held session instead of moving it back.
+
+A `.differences.json` without a session folder is left over from an interrupted
+attempt and can be deleted.
+
+Limits:
+
+- `xnat-ingest` never uploads a file named `MANIFEST.json`. If raw data contains
+  one below the top level, the session stays in `staged/` until that file is
+  uploaded to XNAT by hand.
+- When a resource has missing or differently sized files and XNAT holds no other
+  files in it, the whole resource is uploaded again. That replaces its same-size
+  files in XNAT too.
+- When XNAT holds files the staged resource lacks *and* the staged resource brings
+  new or differently sized ones, `xnat-ingest` fails with a `KeyError` and the
+  session stays in `staged/`.
+- While a session waits in `staged/`, a newer batch replaces its files of the same
+  name. The newest correction wins.
 
 ## Where it runs
 
