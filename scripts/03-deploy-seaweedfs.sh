@@ -109,11 +109,12 @@ render "${REPO_DIR}/manifests/01-management/seaweedfs.yaml.tpl" \
     S3_CONFIG_HASH "$S3_CONFIG_HASH" \
     | kubectl apply -f -
 
-# 5b. Phase 2: issue the TLS server cert (cert-manager) + Ingress (nginx)
-# Skipped if cert-manager / ais-edge-ca-issuer / ingress-nginx aren't ready;
+# 5b. Phase 2: issue the TLS server cert (cert-manager) + Ingress (Traefik or legacy nginx)
+# Skipped if cert-manager / ais-edge-ca-issuer / ingress controller aren't ready;
 # falls through with a warning so the legacy HTTP NodePort path still works.
 if kubectl get clusterissuer ais-edge-ca-issuer &>/dev/null \
-   && kubectl get -n ingress-nginx deployment ingress-nginx-controller &>/dev/null; then
+   && (kubectl get -n traefik deployment traefik &>/dev/null \
+       || kubectl get -n ingress-nginx deployment ingress-nginx-controller &>/dev/null); then
     echo "Phase 2 prereqs found — applying SeaweedFS TLS cert + Ingress"
 
     render_with_topology "${REPO_DIR}/manifests/01-management/seaweedfs-tls-cert.yaml.tpl" \

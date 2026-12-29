@@ -36,7 +36,10 @@ controller:
     proxy-body-size: "50g"
     proxy-read-timeout: "3600"
     proxy-send-timeout: "3600"
-    use-forwarded-headers: "true"
+    use-forwarded-headers: "false"
+    allow-snippet-annotations: "false"
+    server-tokens: "false"
+    ssl-protocols: "TLSv1.2 TLSv1.3"
   # Tolerate single-node taints if any exist
   tolerations:
     - operator: Exists

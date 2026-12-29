@@ -73,7 +73,9 @@ kubectl delete namespace observability --ignore-not-found 2>/dev/null || true
 sudo sed -i '/# ais-edge observability hostnames/,+1d' /etc/hosts 2>/dev/null || true
 
 echo ""
-echo "=== Removing nginx-ingress (Phase 2 :443 listener) ==="
+echo "=== Removing ingress controllers (Traefik / legacy ingress-nginx) ==="
+helm uninstall traefik -n traefik 2>/dev/null || true
+kubectl delete namespace traefik --ignore-not-found 2>/dev/null || true
 helm uninstall ingress-nginx -n ingress-nginx 2>/dev/null || true
 kubectl delete namespace ingress-nginx --ignore-not-found 2>/dev/null || true
 

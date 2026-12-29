@@ -1,0 +1,152 @@
+# Traefik v3.8.3+ production values for AIS management/XNAT host
+# Replaces EOL ingress-nginx using Traefik's kubernetesIngressNGINX provider.
+# Consumes existing IngressClass "nginx" and nginx.ingress.kubernetes.io/* annotations
+# including k0smotron ssl-passthrough for edge-rsl60.
+#
+# Installed via:
+#   helm upgrade --install traefik traefik/traefik \
+#     --version 43.4.0 \
+#     --namespace traefik \
+#     -f manifests/01-management/traefik-values.yaml
+
+deployment:
+  kind: Deployment
+  replicas: 1
+
+# Single-node hostPort binding requires Recreate so upgrades never deadlock on ports 80/443.
+updateStrategy:
+  type: Recreate
+  rollingUpdate: null
+
+# Keep the existing IngressClass "nginx" (controller: k8s.io/ingress-nginx).
+ingressClass:
+  enabled: false
+
+core:
+  strictTLSOptions: true
+  strictHTTPServersTransport: true
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+api:
+  dashboard: false
+
+providers:
+  kubernetesCRD:
+    enabled: true
+    allowCrossNamespace: false
+    allowExternalNameServices: false
+    crossProviderNamespaces: [""]
+    defaultTLSResourcesNamespace: "traefik"
+    namespaces: ["traefik"]
+    safeNaming: false
+  kubernetesIngress:
+    enabled: false
+  kubernetesIngressNGINX:
+    enabled: true
+    controllerClass: "k8s.io/ingress-nginx"
+    ingressClass: "nginx"
+    ingressClassByName: false
+    watchIngressWithoutClass: false
+    publishService:
+      enabled: false
+    publishStatusAddress: "10.168.0.2"
+    disableSvcExternalName: true
+    allowCrossNamespaceResources: false
+    allowSnippetAnnotations: false
+    strictValidatePathType: true
+    proxyRequestBuffering: false
+    proxyBuffering: false
+    proxyBodySize: 0
+    proxyConnectTimeout: 150
+    proxyReadTimeout: 3600
+    proxySendTimeout: 3600
+    httpEntryPoint: "web"
+    httpsEntryPoint: "websecure"
+
+tlsOptions:
+  default:
+    minVersion: VersionTLS12
+    sniStrict: false
+
+extraObjects:
+  - apiVersion: traefik.io/v1alpha1
+    kind: Middleware
+    metadata:
+      name: hsts
+      namespace: traefik
+    spec:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        forceSTSHeader: true
+
+serversTransport:
+  forwardingTimeouts:
+    readTimeout: 0s
+    writeTimeout: 0s
+  minVersion: VersionTLS12
+
+ports:
+  web:
+    port: 8000
+    hostPort: 80
+    exposedPort: 80
+    forwardedHeaders:
+      insecure: false
+      trustedIPs: []
+      addXForwardedSchemeHeaders: true
+    transport:
+      respondingTimeouts:
+        readTimeout: 0s
+        writeTimeout: 0s
+        idleTimeout: 3600s
+  websecure:
+    port: 8443
+    hostPort: 443
+    exposedPort: 443
+    http:
+      middlewares:
+        - traefik-hsts@kubernetescrd
+    forwardedHeaders:
+      insecure: false
+      trustedIPs: []
+      addXForwardedSchemeHeaders: true
+    transport:
+      respondingTimeouts:
+        readTimeout: 0s
+        writeTimeout: 0s
+        idleTimeout: 3600s
+
+# ClusterIP + direct hostPort 80/443 avoids k3s svclb SNAT (preserving real external
+# client IPs) and avoids exposing extra NodePorts.
+service:
+  enabled: true
+  spec:
+    type: ClusterIP
+
+log:
+  level: INFO
+
+accessLog:
+  enabled: true
+  format: json
+  fields:
+    headers:
+      defaultMode: drop
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+  readOnlyRootFilesystem: true
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 2000m
+    memory: 1Gi
