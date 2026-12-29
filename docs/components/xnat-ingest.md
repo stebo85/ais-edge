@@ -73,8 +73,14 @@ purpose, for example by refacing. To resolve a conflict:
      deployment back to 1.
   7. Once the log shows the session archived, delete the `.differences.json`.
 
+A `.differences.json` without a session folder is left over from an interrupted
+attempt and can be deleted.
+
 Limits:
 
+- `xnat-ingest` never uploads a file named `MANIFEST.json`. If raw data contains
+  one below the top level, the session stays in `staged/` until that file is
+  uploaded to XNAT by hand.
 - When a resource has missing or differently sized files and XNAT holds no other
   files in it, the whole resource is uploaded again. That replaces its same-size
   files in XNAT too.

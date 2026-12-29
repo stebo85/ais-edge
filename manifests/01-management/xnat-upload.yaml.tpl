@@ -820,7 +820,11 @@ spec:
                   staged_files = []
                   for obj in objects:
                       parts = obj['Key'][len(prefix):].split('/')
-                      if parts[-1] in {'', 'MANIFEST.json'} or parts == ['METADATA.yaml']:
+                      if parts[-1] == '' or parts == ['METADATA.yaml']:
+                          continue
+                      # xnat-ingest never uploads a deeper MANIFEST.json, which is data.
+                      # Expecting it keeps such a session staged instead of losing it.
+                      if parts[-1] == 'MANIFEST.json' and len(parts) == (3 if '.' in parts[0] else 2):
                           continue
                       if len(parts) >= 3 and '.' in parts[0]:
                           scan_id = parts[0].split('.', 1)[0]
@@ -913,20 +917,22 @@ spec:
 
                   Two scan directories with the same scan ID can hold the same XNAT file.
                   """
-                  resources = {}
+                  sources = {}
+                  folders = {}
                   for resource_uri, relative, key in staged_files:
-                      resources.setdefault(resource_uri, {}).setdefault(relative, []).append(key)
+                      sources.setdefault((resource_uri, relative), []).append(key)
+                      folder = key[:-len(relative)]
+                      folders.setdefault((resource_uri, folder), {})[relative] = key
 
                   def differing(resource_uri, files):
                       paths = stored_file_paths(xnat_session, resource_uri)
-                      # Read every source, so that an unreadable one is never held unseen.
                       return [
-                          relative for relative, keys in files.items()
-                          if not all([same_content(s3, key, paths[relative]) for key in keys])
+                          relative for relative, key in files.items()
+                          if not same_content(s3, key, paths[relative])
                       ]
 
                   differences = []
-                  for resource_uri, files in resources.items():
+                  for (resource_uri, _folder), files in folders.items():
                       candidates = [resource_uri]
                       different = differing(resource_uri, files)
                       # The uploader stores some scan DICOMs as "secondary". If XNAT holds
@@ -949,7 +955,7 @@ spec:
                       for relative in different:
                           differences.append({
                               'xnat': [f'{uri}/files/{urllib.parse.quote(relative)}' for uri in candidates],
-                              'staged': files[relative],
+                              'staged': sources[resource_uri, relative],
                           })
                   return differences
 
@@ -1026,24 +1032,25 @@ spec:
                           source_path = f"{bucket_path}/{prefix.rstrip('/')}"
                           if differences:
                               # Never overwrite XNAT here: its copy may have been
-                              # changed on purpose. Nothing expires conflicts/. Move
-                              # first: the directory alone marks the session as held.
+                              # changed on purpose. Nothing expires conflicts/. Write
+                              # the report first, so that a held session always has
+                              # one. A report without a session is harmless.
                               held = f"conflicts/{stamp}/{session_name}"
                               try:
-                                  filer_move(source_path, f"{bucket_path}/{held}")
-                                  print(
-                                      f"content conflict {prefix}: {len(differences)} files "
-                                      f"differ from XNAT at the same size; XNAT unchanged, "
-                                      f"session held in {held}/: {differences[:3]}"
-                                  )
                                   s3.put_object(
                                       Bucket=bucket,
                                       Key=f"{held}.differences.json",
                                       Body=json.dumps(differences, indent=2).encode(),
                                       ContentType="application/json",
                                   )
+                                  filer_move(source_path, f"{bucket_path}/{held}")
+                                  print(
+                                      f"content conflict {prefix}: {len(differences)} files "
+                                      f"differ from XNAT at the same size; XNAT unchanged, "
+                                      f"session held in {held}/: {differences[:3]}"
+                                  )
                               except Exception as exc:
-                                  print(f"content conflict {prefix}: could not finish holding it: {exc}")
+                                  print(f"content conflict {prefix}: could not hold it, will retry: {exc}")
                               continue
 
                           marker = session_backup_marker(session_name)

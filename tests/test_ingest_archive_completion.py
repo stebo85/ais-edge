@@ -95,7 +95,8 @@ class ArchiveCompletionTests(unittest.TestCase):
         self.assertFalse(self.check_scan_resources(
             {'DICOM/a.dcm': 100}, {'secondary': {'a.dcm': 100}}))
 
-    def run_archive(self, staged, stored, fail_move=(), backed_up=(), hide=(), unreadable=()):
+    def run_archive(self, staged, stored, fail_move=(), backed_up=(), hide=(), unreadable=(),
+                    fail_put=False):
         """Run the complete archive step for sessions in a fake XNAT and bucket.
 
         staged: session -> {path: bytes}. stored: session -> {'<scan>/<resource>/<path>': bytes}.
@@ -156,10 +157,14 @@ class ArchiveCompletionTests(unittest.TestCase):
                     raise OSError('cannot read ' + Key)
                 return {'Body': io.BytesIO(contents[Key])}
 
+            def put_object(Bucket, Key, Body, ContentType):
+                if fail_put:
+                    raise OSError('cannot write ' + Key)
+                reports[Key] = json.loads(Body)
+
             s3 = SimpleNamespace(
                 get_paginator=lambda _name: SimpleNamespace(paginate=paginate),
-                get_object=get_object,
-                put_object=lambda Bucket, Key, Body, ContentType: reports.update({Key: json.loads(Body)}))
+                get_object=get_object, put_object=put_object)
 
             def urlopen(request, timeout):
                 url = urllib.parse.urlparse(request.full_url)
@@ -269,8 +274,30 @@ class ArchiveCompletionTests(unittest.TestCase):
             {'v': {'1.R/FILES/a': b'new'}, 'w': {'1.R/FILES/a': b'ok'}},
             {'v': {'1/FILES/a': b'old'}, 'w': {'1/FILES/a': b'ok'}}, fail_move=['v'])
         self.assertEqual([o[1] for o in operations], ['/buckets/b/staged/p.s.w'])
-        self.assertEqual(reports, {})
-        self.assertIn('could not finish holding it', log)
+        self.assertIn('could not hold it', log)
+
+    def test_session_is_not_moved_without_its_report(self):
+        operations, reports, _ = self.run_archive(
+            {'v': {'1.R/FILES/a': b'new'}}, {'v': {'1/FILES/a': b'old'}}, fail_put=True)
+        self.assertEqual((operations, reports), ([], {}))
+
+    def test_scan_folders_sharing_an_id_are_matched_separately(self):
+        # A is stored as secondary, B as DICOM. A's name in DICOM is another image.
+        staged = {'1.A/DICOM/a.dcm': b'aaa', '1.B/DICOM/b.dcm': b'bbb'}
+        stored = {'1/DICOM/a.dcm': b'img', '1/DICOM/b.dcm': b'bbb', '1/secondary/a.dcm': b'aaa'}
+        (operation,), reports, _ = self.run_archive({'v': staged}, {'v': stored})
+        self.assertIn('/uploaded/', operation[2])
+        _, reports, _ = self.run_archive({'v': staged}, {'v': {**stored, '1/secondary/a.dcm': b'old'}})
+        (report,), = reports.values()
+        self.assertEqual(len(report['xnat']), 2)
+        self.assertEqual(report['staged'], ['staged/p.s.v/1.A/DICOM/a.dcm'])
+
+    def test_nested_manifest_is_data_and_never_discarded(self):
+        operations, _, log = self.run_archive(
+            {'v': {'1.R/FILES/a': b'x', '1.R/FILES/MANIFEST.json': b'{}', '1.R/FILES/sub/MANIFEST.json': b'd'}},
+            {'v': {'1/FILES/a': b'x'}}, backed_up=['v'])
+        self.assertEqual(operations, [])
+        self.assertIn('sub/MANIFEST.json', log)
 
     def test_only_the_session_metadata_file_is_ignored(self):
         operations, reports, _ = self.run_archive(
