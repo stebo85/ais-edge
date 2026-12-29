@@ -703,6 +703,7 @@ spec:
               archive_uploaded_sessions() {
                 python3 - "$wait_period" <<'PY'
               import datetime
+              import json
               import os
               import sys
               import traceback
@@ -723,6 +724,8 @@ spec:
               object_store = os.environ.get(
                   "OBJECT_STORE_SESSIONS", "/object-store/sessions"
               )
+              # Where XNAT itself sees its archive; mounted here at the same path.
+              xnat_archive = "/data/xnat/archive"
 
               def s3_client():
                   return boto3.client(
@@ -814,7 +817,13 @@ spec:
                   return len(rows)
 
               def xnat_session_matches_staged_files(xsession, objects, prefix):
+                  """Match staged files to XNAT files by path and size.
+
+                  Returns (XNAT resource URI, path in the resource, staged key) for
+                  every file, or an empty list if any file is missing or differs.
+                  """
                   expected_resources = {}
+                  staged_files = []
                   for obj in objects:
                       parts = obj['Key'][len(prefix):].split('/')
                       if parts[-1] in {'', 'MANIFEST.json', 'METADATA.yaml'}:
@@ -834,8 +843,9 @@ spec:
                           )
                           relative = '/'.join(parts[1:])
                       else:
-                          return False
+                          return []
                       expected_resources.setdefault(resource_uri, {})[relative] = obj['Size']
+                      staged_files.append((resource_uri, relative, obj['Key']))
 
                   def resource_mismatches(resource_uri, expected):
                       response = xsession.xnat_session.get(
@@ -850,6 +860,7 @@ spec:
                       }
                       return [path for path, size in expected.items() if actual.get(path) != size]
 
+                  stored_as = {}
                   for resource_uri, expected in expected_resources.items():
                       mismatched = resource_mismatches(resource_uri, expected)
                       # The uploader's classification patch stores non-image and
@@ -858,12 +869,70 @@ spec:
                       parent, _, name = resource_uri.rpartition('/')
                       if mismatched and '/scans/' in parent and name.casefold() == 'dicom':
                           if not resource_mismatches(parent + '/secondary', expected):
+                              stored_as[resource_uri] = parent + '/secondary'
                               continue
                       if mismatched:
                           print(f'archive skip {prefix}: missing or size-mismatched XNAT files '
                                 f'in {resource_uri}: {mismatched[:3]}')
-                          return False
-                  return bool(expected_resources)
+                          return []
+                  return [
+                      (stored_as.get(uri, uri), relative, key)
+                      for uri, relative, key in staged_files
+                  ]
+
+              def stored_file_paths(xnat_session, resource_uri, relatives):
+                  """Map each path in an XNAT resource to its file in the archive."""
+                  response = xnat_session.get(
+                      resource_uri + '/files?format=json&locator=absolutePath'
+                  )
+                  paths = {
+                      row['absolutePath']
+                      for row in response.json()['ResultSet']['Result']
+                  }
+                  # The resource directory is the one below which every expected path
+                  # exists. A nested copy of the same tree can also qualify, but the
+                  # resource directory itself is always the shortest.
+                  first = relatives[0]
+                  roots = [
+                      path[:-len(first)] for path in paths
+                      if path.endswith('/' + first)
+                      and all(path[:-len(first)] + other in paths for other in relatives)
+                  ]
+                  if not roots:
+                      raise RuntimeError(f'no archive directory holds the files of {resource_uri}')
+                  root = min(roots, key=len)
+                  if not root.startswith(xnat_archive + '/') or '..' in root.split('/'):
+                      raise RuntimeError(f'{resource_uri} is outside {xnat_archive}: {root}')
+                  return {relative: root + relative for relative in relatives}
+
+              def same_content(s3, key, path):
+                  body = s3.get_object(Bucket=bucket, Key=key)['Body']
+                  try:
+                      with open(path, 'rb') as stored:
+                          while chunk := body.read(1 << 20):
+                              if stored.read(len(chunk)) != chunk:
+                                  return False
+                          return not stored.read(1)
+                  finally:
+                      body.close()
+
+              def content_differences(xnat_session, s3, staged_files):
+                  """List the files whose staged bytes differ from those in XNAT."""
+                  resources = {}
+                  for resource_uri, relative, key in staged_files:
+                      resources.setdefault(resource_uri, []).append((relative, key))
+                  differences = []
+                  for resource_uri, files in resources.items():
+                      paths = stored_file_paths(
+                          xnat_session, resource_uri, [relative for relative, _key in files]
+                      )
+                      for relative, key in files:
+                          if not same_content(s3, key, paths[relative]):
+                              differences.append({
+                                  'staged': key,
+                                  'xnat': f'{resource_uri}/files/{urllib.parse.quote(relative)}',
+                              })
+                  return differences
 
               def staged_session_uploaded_with_files(connection, session_name, expected_count, objects, prefix):
                   project, _subject, _visit, xnat_session_id = session_ids(session_name)
@@ -871,12 +940,12 @@ spec:
                       xproject = connection.projects[project]
                   except KeyError:
                       print(f"archive skip staged/{session_name}/: project {project!r} does not exist on XNAT")
-                      return False
+                      return []
                   try:
                       xsession = xproject.experiments[xnat_session_id]
                   except KeyError:
                       print(f"archive skip staged/{session_name}/: session {xnat_session_id!r} does not exist on XNAT")
-                      return False
+                      return []
 
                   actual_count = xnat_session_file_count(xsession)
                   if actual_count < expected_count:
@@ -884,7 +953,7 @@ spec:
                           f"archive skip staged/{session_name}/: XNAT session file count "
                           f"is incomplete ({actual_count}/{expected_count})"
                       )
-                      return False
+                      return []
 
                   return xnat_session_matches_staged_files(xsession, objects, prefix)
 
@@ -925,21 +994,45 @@ spec:
                               continue
 
                           try:
-                              ready_to_archive = staged_session_uploaded_with_files(
+                              staged_files = staged_session_uploaded_with_files(
                                   connection,
                                   session_name,
                                   expected_count,
                                   objects,
                                   prefix,
                               )
+                              # XNAT stores no checksums, so xnat-ingest skips a
+                              # resource whose paths and sizes match. Compare the
+                              # bytes before the staged copy becomes disposable.
+                              differences = content_differences(
+                                  connection, s3, staged_files
+                              )
                           except Exception as exc:
                               print(f"archive skip {prefix}: XNAT uploaded check failed: {exc}")
                               continue
 
-                          if not ready_to_archive:
+                          if not staged_files:
                               continue
 
                           source_path = f"{bucket_path}/{prefix.rstrip('/')}"
+                          if differences:
+                              # Never overwrite XNAT here: its copy may have been
+                              # changed on purpose. Nothing expires conflicts/.
+                              held = f"conflicts/{stamp}/{session_name}"
+                              s3.put_object(
+                                  Bucket=bucket,
+                                  Key=f"{held}.differences.json",
+                                  Body=json.dumps(differences, indent=2).encode(),
+                                  ContentType="application/json",
+                              )
+                              filer_move(source_path, f"{bucket_path}/{held}")
+                              print(
+                                  f"content conflict {prefix}: {len(differences)} of "
+                                  f"{len(staged_files)} files differ from XNAT at the "
+                                  f"same size; XNAT unchanged, session held in {held}/"
+                              )
+                              continue
+
                           marker = session_backup_marker(session_name)
                           if (
                               marker
@@ -1049,7 +1142,19 @@ spec:
             - name: object-store
               mountPath: /object-store
               readOnly: true
+            # Stored files are compared with staged ones before archiving.
+            # Backed-up files are links into /data/xnat/object-store.
+            - name: xnat-archive
+              mountPath: /data/xnat/archive
+              readOnly: true
+            - name: object-store
+              mountPath: /data/xnat/object-store
+              readOnly: true
       volumes:
+        - name: xnat-archive
+          hostPath:
+            path: /srv/xnat-local-storage/gpfs/archive
+            type: Directory
         - name: object-store
           hostPath:
             path: /srv/xnat-local-storage/gpfs/object-store

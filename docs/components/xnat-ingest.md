@@ -35,6 +35,33 @@ pulls from SeaweedFS and pushes to XNAT.
 - **Two Secrets:**
   - `xnat-credentials` — server URL, username, password
   - `s3-credentials` — admin S3 access key/secret
+- **Read-only hostPaths** — the XNAT archive and its object store, at the paths
+  XNAT uses, to compare stored files with staged ones
+
+### Same-size corrections
+
+XNAT stores no checksums here, so `xnat-ingest` treats a resource as uploaded
+when its paths and sizes match. Before a staged session leaves `staged/`, the
+upload pod therefore compares every staged file byte by byte with the file in the
+XNAT archive.
+
+- **Identical:** the session is archived as usual.
+- **Different:** XNAT is left unchanged. The session moves to
+  `conflicts/<stamp>/<session>/`, with the differing files listed in
+  `conflicts/<stamp>/<session>.differences.json`. Nothing deletes these copies;
+  `platform-monitor` in ais-devstack reports them.
+- **Cannot be compared:** the session stays in `staged/` and is tried again.
+
+XNAT is never overwritten automatically because its copy may have been changed on
+purpose, for example by refacing. To resolve a conflict:
+
+- **Keep XNAT's version:** delete the held session and its `.differences.json`.
+- **Use the correction:** upload each listed file over its `xnat` path. Then move
+  the held folder back to `staged/<session>/`, provided that folder does not
+  exist. The next pass verifies and archives it. Delete the `.differences.json`.
+
+A resource that also has missing or differently sized files is uploaded again as
+a whole, which replaces all of its staged files in XNAT, same-size ones included.
 
 ## Where it runs
 
