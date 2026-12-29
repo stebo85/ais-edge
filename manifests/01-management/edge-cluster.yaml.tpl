@@ -19,7 +19,7 @@ metadata:
   namespace: {{CLUSTER_NAME}}
 spec:
   replicas: 1
-  version: v1.35.2+k0s.0
+  version: v1.35.12+k0s.0
   externalAddress: {{MGMT_NODE_IP}}
   # Phase 2: NodePort kept for in-cluster reachability of the kubernetes
   # Service (10.96.0.1:443) on the edge worker — kube-router, kube-proxy,

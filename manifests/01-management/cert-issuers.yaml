@@ -33,6 +33,8 @@ spec:
   privateKey:
     algorithm: RSA
     size: 4096
+    # cert-manager 1.18+ makes a new key at renewal by default. Edges trust this CA.
+    rotationPolicy: Never
   issuerRef:
     name: selfsigned-bootstrap
     kind: ClusterIssuer
