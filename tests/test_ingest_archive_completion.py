@@ -292,6 +292,14 @@ class ArchiveCompletionTests(unittest.TestCase):
         self.assertEqual(len(report['xnat']), 2)
         self.assertEqual(report['staged'], ['staged/p.s.v/1.A/DICOM/a.dcm'])
 
+    def test_unrelated_file_does_not_redirect_a_shared_scan_id(self):
+        # a is stored as DICOM and b as secondary; secondary/a is another image.
+        (operation,), reports, _ = self.run_archive(
+            {'v': {'1.A/DICOM/a.dcm': b'aaa', '1.B/DICOM/b.dcm': b'bbb'}},
+            {'v': {'1/DICOM/a.dcm': b'aaa', '1/secondary/a.dcm': b'img', '1/secondary/b.dcm': b'bbb'}})
+        self.assertIn('/uploaded/', operation[2])
+        self.assertEqual(reports, {})
+
     def test_nested_manifest_is_data_and_never_discarded(self):
         operations, _, log = self.run_archive(
             {'v': {'1.R/FILES/a': b'x', '1.R/FILES/MANIFEST.json': b'{}', '1.R/FILES/sub/MANIFEST.json': b'd'}},

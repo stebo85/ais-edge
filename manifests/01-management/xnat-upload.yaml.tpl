@@ -842,8 +842,11 @@ spec:
                           relative = '/'.join(parts[1:])
                       else:
                           return []
-                      expected_resources.setdefault(resource_uri, {})[relative] = obj['Size']
-                      staged_files.append((resource_uri, relative, obj['Key']))
+                      # Scan folders can share a scan ID but be stored in different
+                      # resources, so each folder is matched on its own.
+                      target = (resource_uri, obj['Key'][:-len(relative)])
+                      expected_resources.setdefault(target, {})[relative] = obj['Size']
+                      staged_files.append((target, relative, obj['Key']))
 
                   def resource_mismatches(resource_uri, expected):
                       response = xsession.xnat_session.get(
@@ -859,7 +862,8 @@ spec:
                       return [path for path, size in expected.items() if actual.get(path) != size]
 
                   stored_as = {}
-                  for resource_uri, expected in expected_resources.items():
+                  for target, expected in expected_resources.items():
+                      resource_uri = target[0]
                       mismatched = resource_mismatches(resource_uri, expected)
                       # The uploader's classification patch stores non-image and
                       # Enhanced MR Color scan DICOMs in XNAT's "secondary" resource.
@@ -867,15 +871,15 @@ spec:
                       parent, _, name = resource_uri.rpartition('/')
                       if mismatched and '/scans/' in parent and name.casefold() == 'dicom':
                           if not resource_mismatches(parent + '/secondary', expected):
-                              stored_as[resource_uri] = parent + '/secondary'
+                              stored_as[target] = parent + '/secondary'
                               continue
                       if mismatched:
                           print(f'archive skip {prefix}: missing or size-mismatched XNAT files '
                                 f'in {resource_uri}: {mismatched[:3]}')
                           return []
                   return [
-                      (stored_as.get(uri, uri), relative, key)
-                      for uri, relative, key in staged_files
+                      (stored_as.get(target, target[0]), relative, key)
+                      for target, relative, key in staged_files
                   ]
 
               def stored_file_paths(xnat_session, resource_uri):

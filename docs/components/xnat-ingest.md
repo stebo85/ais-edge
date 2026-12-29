@@ -62,12 +62,14 @@ purpose, for example by refacing. To resolve a conflict:
      newer correction could arrive while you work and be overwritten.
   2. Check that no newer version exists: look at the file now in XNAT, at other
      `conflicts/` folders, and in `incoming/` and `staged/` for the same session.
-  3. If an entry lists more than one `staged` file, two scan folders share a scan
-     ID. Decide which file is right and remove the others from the held session.
-  4. If an entry lists more than one `xnat` path, the scan has both a `DICOM` and a
-     `secondary` resource with that file. Open both: they can be different images.
-     Replace only the one the correction belongs to.
-  5. Upload each listed file over its `xnat` path. Take it from the held folder:
+  3. If an entry lists more than one `xnat` path, the scan has both a `DICOM` and a
+     `secondary` resource with that file. They can hold different images. Open
+     both and decide where each `staged` file of the entry belongs.
+  4. If an entry lists more than one `staged` file, two scan folders share a scan
+     ID. Files that belong to different resources are separate corrections: keep
+     both. Only if two files belong to the same `xnat` path, decide which is right
+     and remove the other from the held session.
+  5. Upload each remaining file over the `xnat` path it belongs to. Take it from the held folder:
      the report's `staged/` paths no longer exist.
   6. If `staged/<session>/` does not exist, move the held folder there. Scale the
      deployment back to 1.
