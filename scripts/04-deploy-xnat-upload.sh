@@ -13,6 +13,8 @@ kubectl create namespace xnat-upload --dry-run=client -o yaml | kubectl apply -f
 XNAT_INTERNAL_URL="${XNAT_INTERNAL_URL:-http://xnat-web.ais-xnat.svc.cluster.local}"
 XNAT_UPLOAD_URL="${XNAT_UPLOAD_URL:-$XNAT_URL}"
 XNAT_UPLOAD_WAIT_PERIOD="${XNAT_UPLOAD_WAIT_PERIOD:-300}"
+# The adapter in xnat-upload.yaml.tpl accepts exactly this version.
+ACCESSIONFLOW_IMAGE="${ACCESSIONFLOW_IMAGE:-ghcr.io/australian-imaging-service/accessionflow:0.21.1@sha256:9ec69b00238a4d472872f1fe638dccdaa6afc4e4fcabfceb917958a19eea4998}"
 XNAT_PROJECT_ADMIN_USERS="${XNAT_PROJECT_ADMIN_USERS:-brosnan,sciget}"
 
 if [[ -n "${XNAT_USER:-}" && -n "${XNAT_PASS:-}" ]]; then
@@ -45,7 +47,7 @@ render "${REPO_DIR}/manifests/01-management/xnat-upload.yaml.tpl" \
     S3_BUCKET "$S3_BUCKET" \
     XNAT_UPLOAD_WAIT_PERIOD "$XNAT_UPLOAD_WAIT_PERIOD" \
     XNAT_PROJECT_ADMIN_USERS "$XNAT_PROJECT_ADMIN_USERS" \
-    XNAT_INGEST_IMAGE "${XNAT_INGEST_IMAGE:-ghcr.io/australian-imaging-service/xnat-ingest:latest}" \
+    ACCESSIONFLOW_IMAGE "$ACCESSIONFLOW_IMAGE" \
     | kubectl apply -f -
 
 refresh_job="xnat-token-refresh-manual-$(date -u +%s)"

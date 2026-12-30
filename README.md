@@ -230,7 +230,7 @@ inbound ports from the internet or management network.
    - Write-only from edge, full access from management
          │
          ▼
-6. xnat-ingest upload (on management node)
+6. accessionflow store xnat (on management node)
    - Reads from s3://ingest-bucket/staged
    - Uploads to XNAT via REST API (XNAT credentials only here)
    - Creates project/subject/session/scan hierarchy in XNAT
