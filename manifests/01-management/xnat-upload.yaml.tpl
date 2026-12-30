@@ -31,8 +31,6 @@ metadata:
   namespace: xnat-upload
   annotations:
     ais-devstack/ingest-fsmv: "2026-08-06"
-    ais-devstack/resource-root-hotfix: "xnat-ingest-manifest-root-v1"
-    ais-devstack/non-image-dicom-scan-modality: "xnat-ingest-non-image-other-dicom-v4"
   labels:
     app: xnat-ingest
     component: upload
@@ -54,16 +52,13 @@ spec:
         component: upload
       annotations:
         ais-devstack/ingest-fsmv: "2026-08-06"
-        ais-devstack/resource-root-hotfix: "xnat-ingest-manifest-root-v1"
-        ais-devstack/non-image-dicom-scan-modality: "xnat-ingest-non-image-other-dicom-v4"
     spec:
       containers:
         - name: upload
-          # Default points at our fork on ghcr.io with the AIS_LOG_FORMAT=json
-          # patch. Override XNAT_INGEST_IMAGE
-          # in config/management.env when upstream merges to switch back to
-          # ghcr.io/australian-imaging-service/xnat-ingest:latest.
-          image: {{XNAT_INGEST_IMAGE}}
+          # The upstream image, unmodified. The edge sorter still runs
+          # xnat-ingest v5 (see docs/components/xnat-ingest.md); accessionflow
+          # reads the sessions it stages.
+          image: {{ACCESSIONFLOW_IMAGE}}
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -71,222 +66,151 @@ spec:
               loop_seconds=60
               wait_period="${XNAT_UPLOAD_WAIT_PERIOD:-300}"
 
-              # xnat-ingest v5 creates the top-level temporary upload
-              # directory but not parents for nested resource files before
-              # hard-linking them. Raw scanner resources commonly contain
-              # subdirectories (for example S033-1_physio/*), which otherwise
-              # fail after a full S3 download with FileNotFoundError. Apply a
-              # guarded, idempotent startup patch until the fix is in the
-              # deployed upstream image.
-              python3 - <<'PY'
+              # Runs the unmodified upstream `accessionflow store xnat`, adjusted only
+              # where this site must differ. Each adjustment replaces one public
+              # function or method, and none edits installed files. The version check
+              # stops the pod if the image changes, so review these on every upgrade.
+              store_staged_sessions() {
+                python3 - "$@" <<'PY'
+              import functools
+              import importlib.metadata
+              import sys
+              import urllib.parse
               from pathlib import Path
 
-              def exact_patch(path, old, new, label):
-                  source = path.read_text()
-                  if new in source:
-                      print(f"{label} already present")
-                  elif source.count(old) == 1:
-                      path.write_text(source.replace(old, new))
-                      print(f"applied {label}")
-                  else:
-                      raise RuntimeError(
-                          f"{path} changed; cannot safely apply {label}"
-                      )
+              import attrs
+              import xnat
+              import xnat.mixin
+              import yaml
+              from fileformats.core import FileSet
 
-              upload_path = Path(
-                  "/usr/local/lib/python3.12/dist-packages/xnat_ingest/api/upload_.py"
-              )
-              resource_path = Path(
-                  "/usr/local/lib/python3.12/dist-packages/xnat_ingest/model/resource.py"
-              )
-              fileset_path = Path(
-                  "/usr/local/lib/python3.12/dist-packages/fileformats/core/fileset.py"
-              )
-              exact_patch(
-                  resource_path,
-                  """        fileset = datatype(fspaths)\n        resource = cls(name=resource_dir.name, fileset=fileset, checksums=checksums)""",
-                  """        fileset = datatype(fspaths)\n        # FileSet.parent normally collapses a sole common top-level directory.\n        # Keep the manifest's resource directory as the path/checksum root so\n        # manifest keys and uploaded XNAT paths remain identical.\n        fileset._xnat_ingest_resource_root = resource_dir\n        resource = cls(name=resource_dir.name, fileset=fileset, checksums=checksums)""",
-                  "manifest resource-root marker",
-              )
-              exact_patch(
-                  fileset_path,
-                  """        return Path(os.path.commonpath([p.parent for p in self.fspaths]))""",
-                  """        return getattr(\n            self,\n            \"_xnat_ingest_resource_root\",\n            Path(os.path.commonpath([p.parent for p in self.fspaths])),\n        )""",
-                  "manifest resource-root parent fix",
-              )
-              exact_patch(
-                  upload_path,
-                  """                                dest = upload_dir / fspath.relative_to(dir_to_upload)\n                                dest.hardlink_to(fspath)""",
-                  """                                dest = upload_dir / fspath.relative_to(dir_to_upload)\n                                dest.parent.mkdir(parents=True, exist_ok=True)\n                                dest.hardlink_to(fspath)""",
-                  "nested-resource upload parent fix",
-              )
-              exact_patch(
-                  upload_path,
-                  """                            xresource.upload_dir(upload_dir, method=upload_method)""",
-                  """                            xresource.upload_dir(\n                                upload_dir, method=upload_method, overwrite=True\n                            )""",
-                  "partial-resource overwrite fix",
-              )
-              exact_patch(
-                  upload_path,
-                  """                    if isinstance(resource.fileset, File):\n                        for fspath in resource.fileset.fspaths:\n                            logger.debug(\n                                "Uploading '%s' to '%s' in %s",\n                                fspath,\n                                fspath.name,\n                                xresource,\n                            )\n                            xresource.upload(str(fspath), fspath.name)\n                    else:\n                        # Upload the contents of the resource to XNAT\n                        upload_method = UploadMethod.select_method(\n                            methods, type(resource.fileset)\n                        )\n                        # Get the directory containing the files to upload\n                        # and create a temporary upload directory alongside it\n                        # to hardlink files to upload in each batch into\n                        dir_to_upload = resource.fileset.parent\n                        upload_dir = dir_to_upload.parent / (\n                            "." + dir_to_upload.name + "-upload"\n                        )\n                        # Split the files to upload into batches and hardlink them into\n                        # separate directories so we can use upload_dir\n                        files_to_upload = list(resource.fileset.fspaths)""",
-                  """                    existing_sizes = getattr(\n                        xresource, "_xnat_ingest_remote_sizes", None\n                    )\n                    files_to_upload = list(resource.fileset.fspaths)\n                    if existing_sizes is not None:\n                        files_to_upload = [\n                            fspath\n                            for fspath in files_to_upload\n                            if existing_sizes.get(\n                                str(fspath.relative_to(resource.fileset.parent))\n                            )\n                            != fspath.stat().st_size\n                        ]\n                    if not files_to_upload:\n                        logger.info(\n                            "Skipping '%s' resource as no staged files need uploading",\n                            resource.path,\n                        )\n                        continue\n                    if isinstance(resource.fileset, File):\n                        for fspath in files_to_upload:\n                            logger.debug(\n                                "Uploading '%s' to '%s' in %s",\n                                fspath,\n                                fspath.name,\n                                xresource,\n                            )\n                            xresource.upload(\n                                str(fspath), fspath.name, overwrite=True\n                            )\n                    else:\n                        # Upload the contents of the resource to XNAT\n                        upload_method = UploadMethod.select_method(\n                            methods, type(resource.fileset)\n                        )\n                        # Get the directory containing the files to upload\n                        # and create a temporary upload directory alongside it\n                        # to hardlink files to upload in each batch into\n                        dir_to_upload = resource.fileset.parent\n                        upload_dir = dir_to_upload.parent / (\n                            "." + dir_to_upload.name + "-upload"\n                        )\n                        # Split the files to upload into batches and hardlink them into\n                        # separate directories so we can use upload_dir""",
-                  "existing-resource unchanged-file filter fix",
-              )
-              exact_patch(
-                  upload_path,
-                  """                            if remote_checksums != calc_checksums:\n                                extra_keys = set(remote_checksums) - set(calc_checksums)\n                                missing_keys = set(calc_checksums) - set(\n                                    remote_checksums\n                                )\n                                intersect_keys = set(calc_checksums) & set(\n                                    remote_checksums\n                                )\n                                mismatching = [\n                                    k\n                                    for k, v in intersect_keys\n                                    if v != remote_checksums[k]\n                                ]\n                                raise RuntimeError(""",
-                  """                            missing_keys = set(calc_checksums) - set(\n                                remote_checksums\n                            )\n                            mismatching = [\n                                k\n                                for k, v in calc_checksums.items()\n                                if k in remote_checksums and remote_checksums[k] != v\n                            ]\n                            if missing_keys or mismatching:\n                                extra_keys = set(remote_checksums) - set(calc_checksums)\n                                raise RuntimeError(""",
-                  "extra-file checksum check fix",
-              )
-              exact_patch(
-                  upload_path,
-                  """                if session_listing.all_uploaded(xnat_repo.connection):""",
-                  """                # Resource-label presence alone does not prove a complete upload.\n                if False and session_listing.all_uploaded(xnat_repo.connection):""",
-                  "label-only session skip disable",
-              )
+              from accessionflow.cli import cli
+              from accessionflow.model.accession import Accession
+              from accessionflow.model.resource import Resource
+              from accessionflow.stores.xnat import remotes
+              from accessionflow.stores.xnat.api import store_api
 
-              mixin_path = Path(
-                  "/usr/local/lib/python3.12/dist-packages/xnat/mixin.py"
-              )
-              exact_patch(
-                  mixin_path,
-                  """            for file_path in directory.rglob("*"):\n                if os.path.getsize(file_path) == 0:""",
-                  """            for file_path in directory.rglob("*"):\n                if not file_path.is_file() or os.path.getsize(file_path) == 0:""",
-                  "per-file directory filter fix",
-              )
-
-              remotes_path = Path(
-                  "/usr/local/lib/python3.12/dist-packages/xnat_ingest/helpers/remotes.py"
-              )
-              RESOURCE_OLD = '''    resource_name = resource.name
-
-                  if resource.scan is None:'''
-              RESOURCE_NEW = '''    resource_name = resource.name
-                  metadata = (
-                      resource.metadata or {}
-                      if resource.scan is not None and resource.name.casefold() == "dicom"
-                      else {}
+              SUPPORTED = "0.21.1"
+              installed = importlib.metadata.version("accessionflow")
+              if installed != SUPPORTED:
+                  raise SystemExit(
+                      f"accessionflow {installed} is not the reviewed version {SUPPORTED}"
                   )
-                  non_image_dicom = (
-                      metadata.get("Modality") == "PR"
-                      or str(metadata.get("SOPClassUID", "")) in {
-                          "1.2.840.10008.5.1.4.1.1.4.2",  # MR Spectroscopy Storage
-                          "1.2.840.10008.5.1.4.1.1.66",  # Raw Data Storage
-                          "1.2.840.10008.5.1.4.1.1.7.3",  # Multi-frame Grayscale Word SC
-                      }
+
+              # 1. XNAT session labels here are <subject>_<visit>. Upstream uses the
+              #    visit alone, which would give all raw uploads of a project the label
+              #    "samba_upload" and would not find any session already in XNAT.
+              def session_label(subject, visit):
+                  return f"{subject}_{visit}"
+
+              def listing_session_id(self):
+                  if self.is_session_only:
+                      return self.name
+                  return session_label(self.ids[1], self.ids[2])
+
+              remotes.XnatSessionListing.session_id = property(listing_session_id)
+
+              labels_from_dirname = Accession._labels_from_dirname.__func__
+
+              def site_labels_from_dirname(cls, dirname, metadata):
+                  labels, run_uid = labels_from_dirname(cls, dirname, metadata)
+                  labels["session"] = session_label(labels["subject"], labels["session"])
+                  return labels, run_uid
+
+              Accession._labels_from_dirname = classmethod(site_labels_from_dirname)
+
+              # 2. Raw uploads carry no DICOM header. The edge writes their modality to
+              #    METADATA.yaml, which upstream does not read.
+              load_accession = Accession.load.__func__
+
+              def site_load(cls, session_dir, *args, **kwargs):
+                  session = load_accession(cls, session_dir, *args, **kwargs)
+                  edge_metadata = session_dir / "METADATA.yaml"
+                  if session.metadata.get("Modality") is None and edge_metadata.exists():
+                      modality = (yaml.safe_load(edge_metadata.read_text()) or {}).get("Modality")
+                      if modality:
+                          session.metadata["Modality"] = modality
+                  return session
+
+              Accession.load = classmethod(site_load)
+
+              # 3. A later batch holds only new files, and a truncated file must be sent
+              #    again. Upstream refuses both. Files that only XNAT has are left alone.
+              #    A file with the same size but other content is never overwritten:
+              #    archive_uploaded_sessions compares the bytes and holds the session.
+              compare = remotes.compare_resource_with_xnat
+
+              def site_compare(local_checksums, xnat_checksums, local_sizes=None):
+                  comparison = compare(local_checksums, xnat_checksums, local_sizes)
+                  remote_sizes = getattr(xnat_checksums, "sizes", {})
+                  truncated = {
+                      name
+                      for name in comparison.differing
+                      if name in (local_sizes or {})
+                      and name in remote_sizes
+                      and local_sizes[name] != remote_sizes[name]
+                  }
+                  return attrs.evolve(
+                      comparison,
+                      missing=comparison.missing | truncated,
+                      differing=comparison.differing - truncated,
+                      extra=set(),
                   )
-                  secondary_dicom = non_image_dicom or (
-                      str(metadata.get("SOPClassUID", "")) == "1.2.840.10008.5.1.4.1.1.4.3"
+
+              remotes.compare_resource_with_xnat = site_compare
+              store_api.compare_resource_with_xnat = site_compare
+
+              # Only files chosen above are sent, so overwriting is limited to them.
+              resource_class = xnat.mixin.AbstractResource
+              for method in ("upload_data", "upload_dir"):
+                  setattr(
+                      resource_class,
+                      method,
+                      functools.partialmethod(getattr(resource_class, method), overwrite=True),
                   )
-                  if secondary_dicom:
-                      resource_name = "secondary"
 
-                  if resource.scan is None:'''
-              CLASS_OLD = '''        if modality == "SC":
-                          ScanClass = xclasses.ScScanData'''
-              CLASS_NEW = '''        if non_image_dicom:
-                          ScanClass = xclasses.OtherDicomScanData
-                      elif modality == "SC":
-                          ScanClass = xclasses.ScScanData'''
-              LEGACY_PR = '''        elif modality == "PR":
-                          ScanClass = xclasses.OtherDicomScanData
-              '''
-              LEGACY_NON_IMAGE = '''        elif modality == "PR" or (
-                          resource.metadata
-                          and str(resource.metadata.get("SOPClassUID", ""))
-                          == "1.2.840.10008.5.1.4.1.1.7.3"
-                      ):
-                          # Presentation States and Multi-frame Grayscale Word Secondary
-                          # Capture objects are DICOM, but not MR image scans in XNAT.
-                          ScanClass = xclasses.OtherDicomScanData
-              '''
+              # xnatpy puts file names into the URL unencoded: "#" and "?" would cut a
+              # name short, and XNAT stores "+" as a space next to an encoded character.
+              original_upload = resource_class.upload
 
-
-              def patch_source(source):
-                  """Accept pristine v5, the prior guarded patches, or our complete patch."""
-                  previous = RESOURCE_NEW.replace('            "1.2.840.10008.5.1.4.1.1.66",  # Raw Data Storage\n', "").replace(
-                      '    secondary_dicom = non_image_dicom or (\n        str(metadata.get("SOPClassUID", "")) == "1.2.840.10008.5.1.4.1.1.4.3"\n    )\n    if secondary_dicom:\n        resource_name = "secondary"\n', '    if non_image_dicom:\n        resource_name = "secondary"\n'
+              def site_upload(self, path, remotepath=None, *args, **kwargs):
+                  name = str(remotepath) if remotepath is not None else Path(path).name
+                  kwargs.setdefault("overwrite", True)
+                  return original_upload(
+                      self, path, urllib.parse.quote(name), *args, **kwargs
                   )
-                  if previous != RESOURCE_NEW and source.count(previous) == 1:
-                      source = source.replace(previous, RESOURCE_NEW, 1)
-                  if RESOURCE_NEW in source and CLASS_NEW in source:
-                      return source
-                  if source.count(RESOURCE_OLD) != 1 or source.count(CLASS_OLD) != 1:
-                      raise RuntimeError("xnat-ingest classification changed; refusing an unsafe patch")
-                  for old in (LEGACY_NON_IMAGE, LEGACY_PR):
-                      if old in source:
-                          if source.count(old) != 1:
-                              raise RuntimeError("ambiguous legacy DICOM scan classifier")
-                          source = source.replace(old, "", 1)
-                  result = source.replace(RESOURCE_OLD, RESOURCE_NEW, 1).replace(CLASS_OLD, CLASS_NEW, 1)
-                  compile(result, "remotes.py", "exec")
-                  return result
 
+              resource_class.upload = site_upload
 
-              remotes_path.write_text(patch_source(remotes_path.read_text()))
-              print("non-image DICOM classification and secondary resource patch verified")
-              exact_patch(
-                  remotes_path,
-                  """import tempfile\nimport typing as ty""",
-                  """import tempfile\nimport typing as ty\nimport urllib.parse""",
-                  "nested-resource URI decode import",
-              )
-              exact_patch(
-                  remotes_path,
-                  """        if checksums != resource.checksums:\n            difference = {\n                k: (v, resource.checksums[k])\n                for k, v in checksums.items()\n                if v != resource.checksums[k]\n            }\n            logger.error(\n                "'%s' resource in '%s' already exists on XNAT with "\n                "different checksums. Please delete on XNAT to overwrite:\\n%s",\n                resource_name,\n                resource.scan.path,\n                pprint.pformat(difference),\n            )""",
-                  """        local_checksums = resource.checksums or {}\n        if any(checksums.values()) and local_checksums:\n            difference = {\n                k: (checksums.get(k), v)\n                for k, v in local_checksums.items()\n                if checksums.get(k) != v\n            }\n            if difference:\n                logger.error(\n                    "'%s' resource in '%s' already exists on XNAT with "\n                    "different checksums. Please delete on XNAT to overwrite:\\n%s",\n                    resource_name,\n                    resource.scan.path,\n                    pprint.pformat(difference),\n                )""",
-                  "existing-resource checksum diff fix",
-              )
-              exact_patch(
-                  remotes_path,
-                  """        return None\n    logger.debug(\n        "Creating resource %s in %s",\n        resource_name,\n        resource.scan.path,\n    )""",
-                  """        remote_sizes = get_xnat_file_sizes(xresource)\n        local_sizes = calculate_file_sizes(resource.fileset)\n        complete_without_checksums = (\n            bool(checksums)\n            and not any(checksums.values())\n            and bool(local_sizes)\n            and local_sizes.items() <= remote_sizes.items()\n        )\n        if checksums and any(checksums.values()) and local_checksums and local_checksums.items() <= checksums.items() or complete_without_checksums:\n            if complete_without_checksums:\n                logger.info(\n                    "Treating %s in %s as complete from matching paths and sizes "\n                    "because XNAT checksums are disabled",\n                    resource_name,\n                    resource.scan.path,\n                )\n            return None\n        xresource._xnat_ingest_remote_sizes = remote_sizes\n        logger.warning(\n            "Resuming incomplete resource %s in %s",\n            resource_name,\n            resource.scan.path,\n        )\n        return xresource\n    logger.debug(\n        "Creating resource %s in %s",\n        resource_name,\n        resource.scan.path,\n    )""",
-                  "partial-resource resume fix",
-              )
-              exact_patch(
-                  remotes_path,
-                  """            if checksums != resource.checksums:\n                difference = {\n                    k: (v, resource.checksums[k])\n                    for k, v in checksums.items()\n                    if v != resource.checksums[k]\n                }\n                logger.error(\n                    "'%s' session resource already exists on XNAT. Please delete on XNAT to overwrite:\\n%s",\n                    resource_name,\n                    pprint.pformat(difference),\n                )\n            return None""",
-                  """            local_checksums = resource.checksums or {}\n            if any(checksums.values()) and local_checksums:\n                difference = {\n                    k: (checksums.get(k), v)\n                    for k, v in local_checksums.items()\n                    if checksums.get(k) != v\n                }\n                if difference:\n                    logger.error(\n                        "'%s' session resource already exists on XNAT. Please delete on XNAT to overwrite:\\n%s",\n                        resource_name,\n                        pprint.pformat(difference),\n                    )\n            remote_sizes = get_xnat_file_sizes(xresource)\n            local_sizes = calculate_file_sizes(resource.fileset)\n            complete_without_checksums = (\n                bool(checksums)\n                and not any(checksums.values())\n                and bool(local_sizes)\n                and local_sizes.items() <= remote_sizes.items()\n            )\n            if checksums and any(checksums.values()) and local_checksums and local_checksums.items() <= checksums.items() or complete_without_checksums:\n                if complete_without_checksums:\n                    logger.info(\n                        "Treating session resource %s in %s as complete from matching paths and sizes "\n                        "because XNAT checksums are disabled",\n                        resource_name,\n                        xsession.label,\n                    )\n                return None\n            xresource._xnat_ingest_remote_sizes = remote_sizes\n            logger.warning(\n                "Resuming incomplete session resource %s in %s",\n                resource_name,\n                xsession.label,\n            )\n            return xresource""",
-                  "session-resource resume fix",
-              )
-              exact_patch(
-                  remotes_path,
-                  """    return dict((r["Name"], r["digest"]) for r in result.json()["ResultSet"]["Result"])\n\n\ndef calculate_checksums(scan: FileSet)""",
-                  """    return {\n        urllib.parse.unquote(r["URI"].split("/files/", 1)[-1]): r["digest"]\n        for r in result.json()["ResultSet"]["Result"]\n    }\n\n\ndef get_xnat_file_sizes(xresource: ty.Any) -> dict[str, int]:\n    result = xresource.xnat_session.get(xresource.uri + "/files")\n    if result.status_code != 200:\n        raise RuntimeError(\n            f"Could not download file sizes for resource {xresource.id}"\n        )\n    return {\n        urllib.parse.unquote(r["URI"].split("/files/", 1)[-1]): int(r["Size"])\n        for r in result.json()["ResultSet"]["Result"]\n    }\n\n\ndef calculate_file_sizes(scan: FileSet) -> dict[str, int]:\n    return {\n        str(path.relative_to(scan.parent)): path.stat().st_size\n        for path in scan.fspaths\n    }\n\n\ndef calculate_checksums(scan: FileSet)""",
-                  "nested-resource completion metadata fix",
-              )
+              # 4. A file-set's root is the common folder of its files. When they all sit
+              #    in one subfolder, upstream drops that folder from their names, and the
+              #    names then no longer match the manifest. Keep the resource folder.
+              load_resource = Resource.load.__func__
+              common_parent = FileSet.parent.fget
 
-              exact_patch(
-                  upload_path,
-                  """                # Extract DICOM metadata\n                logger.info("Extracting metadata from DICOMs on XNAT..")\n                try:\n                    xnat_repo.connection.put(\n                        f"/data/experiments/{xsession.id}?pullDataFromHeaders=true"\n                    )\n                except XNATResponseError as e:\n                    logger.warning(\n                        f"Failed to extract metadata from DICOMs in '{session.name}': {e}"\n                    )""",
-                  """                # Extract DICOM metadata only when this session actually\n                # contains a DICOM resource. Generic scanner raw files can be tens\n                # of GB and must never be handed to XNAT's DICOM header parser.\n                has_dicom_resource = any(\n                    resource.name.casefold() == "dicom"\n                    for resource in session.select_resources(\n                        frameset, always_include=always_include\n                    )\n                )\n                if has_dicom_resource:\n                    logger.info("Extracting metadata from DICOMs on XNAT..")\n                    try:\n                        xnat_repo.connection.put(\n                            f"/data/experiments/{xsession.id}?pullDataFromHeaders=true"\n                        )\n                    except XNATResponseError as e:\n                        logger.warning(\n                            f"Failed to extract metadata from DICOMs in '{session.name}': {e}"\n                        )\n                else:\n                    logger.info(\n                        "Skipping DICOM header extraction for non-DICOM session '%s'",\n                        session.name,\n                    )""",
-                  "non-DICOM header extraction guard",
-              )
-
-              # Alias-token login renders the XNAT landing page before returning
-              # its cookie. Busy sites can exceed xnatpy's fixed ten-second limit
-              # even while authenticated REST requests remain responsive.
-              exact_patch(
-                  Path("/usr/local/lib/python3.12/dist-packages/xnat/__init__.py"),
-                  'response = requests_session.get(server.rstrip("/"), timeout=10, auth=(user, password))',
-                  'response = requests_session.get(server.rstrip("/"), timeout=60, auth=(user, password))',
-                  "alias-token login timeout fix",
-              )
-
-              if not all(
-                  path.exists()
-                  for path in (
-                      upload_path,
-                      resource_path,
-                      fileset_path,
-                      mixin_path,
-                      remotes_path,
-                  )
+              def site_load_resource(
+                  cls, resource_dir, require_manifest=True, check_checksums=True
               ):
-                  raise RuntimeError(
-                      "required xnat-ingest/xnatpy source path is missing"
+                  resource = load_resource(
+                      cls, resource_dir, require_manifest=require_manifest, check_checksums=False
                   )
+                  resource.fileset._resource_root = resource_dir
+                  if resource.checksums is not None and check_checksums:
+                      resource.check_checksums()
+                  return resource
+
+              Resource.load = classmethod(site_load_resource)
+              FileSet.parent = property(
+                  lambda self: self.__dict__.get("_resource_root") or common_parent(self)
+              )
+
+              # 5. Alias-token login renders the XNAT landing page, which can take longer
+              #    than xnatpy's 12 seconds on a busy site.
+              xnat.connect = functools.partial(xnat.connect, pilot_timeout=60)
+
+              cli(["store", "xnat", *sys.argv[1:]], prog_name="accessionflow")
               PY
+              }
 
               promote_incoming_sessions() {
                 python3 - <<'PY'
@@ -574,9 +498,9 @@ spec:
               import urllib.parse
               import urllib.request
 
-              server = os.environ["XINGEST_HOST"].rstrip("/")
-              xnat_user = os.environ["XINGEST_USER"]
-              xnat_pass = os.environ["XINGEST_PASS"]
+              server = os.environ["ACFLOW_HOST"].rstrip("/")
+              xnat_user = os.environ["ACFLOW_USER"]
+              xnat_pass = os.environ["ACFLOW_PASS"]
               admin_users = [
                   user.strip()
                   for user in os.environ.get("XNAT_PROJECT_ADMIN_USERS", "").split(",")
@@ -1023,10 +947,11 @@ spec:
                       return
 
                   with xnat.connect(
-                      os.environ["XINGEST_HOST"],
-                      user=os.environ["XINGEST_USER"],
-                      password=os.environ["XINGEST_PASS"],
+                      os.environ["ACFLOW_HOST"],
+                      user=os.environ["ACFLOW_USER"],
+                      password=os.environ["ACFLOW_PASS"],
                       verify=False,
+                      pilot_timeout=60,
                   ) as connection:
                       for prefix in session_prefixes:
                           objects = list_objects(s3, prefix)
@@ -1122,18 +1047,17 @@ spec:
                 purge_excluded_staged_resources
                 sync_xnat_project_admins || true
                 archive_uploaded_sessions
-                if xnat-ingest upload "s3://${S3_BUCKET}/staged" "${XINGEST_HOST}" \
+                if store_staged_sessions "s3://${S3_BUCKET}/staged" "${ACFLOW_HOST}" \
                     --always-include all \
                     --method per_file generic/file-set \
                     --wait-period "${wait_period}" \
                     --dont-require-manifest \
-                    --dont-verify-ssl \
-                    --store-credentials "${S3_ACCESS_KEY}" "${S3_SECRET_KEY}"; then
+                    --dont-verify-ssl; then
                   purge_excluded_staged_resources
                   sync_xnat_project_admins || true
                   archive_uploaded_sessions
                 else
-                  echo "xnat-ingest upload failed before completing the staged scan; archiving only sessions already complete in XNAT" >&2
+                  echo "accessionflow store failed before completing the staged scan; archiving only sessions already complete in XNAT" >&2
                   purge_excluded_staged_resources
                   sync_xnat_project_admins || true
                   archive_uploaded_sessions
@@ -1146,17 +1070,17 @@ spec:
                 sleep "$sleep_for"
               done
           env:
-            - name: XINGEST_HOST
+            - name: ACFLOW_HOST
               valueFrom:
                 secretKeyRef:
                   name: xnat-credentials
                   key: server
-            - name: XINGEST_USER
+            - name: ACFLOW_USER
               valueFrom:
                 secretKeyRef:
                   name: xnat-credentials
                   key: username
-            - name: XINGEST_PASS
+            - name: ACFLOW_PASS
               valueFrom:
                 secretKeyRef:
                   name: xnat-credentials
@@ -1171,6 +1095,12 @@ spec:
                 secretKeyRef:
                   name: s3-credentials
                   key: secret-key
+            # accessionflow splits this on whitespace. Passing the keys as
+            # arguments would show them in the process list.
+            - name: ACFLOW_STORE_CREDENTIALS
+              value: "$(S3_ACCESS_KEY) $(S3_SECRET_KEY)"
+            - name: TQDM_DISABLE
+              value: "1"
             - name: S3_BUCKET
               value: "{{S3_BUCKET}}"
             - name: XNAT_UPLOAD_WAIT_PERIOD
@@ -1270,7 +1200,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: refresh
-              image: {{XNAT_INGEST_IMAGE}}
+              image: python:3.12-alpine
               imagePullPolicy: IfNotPresent
               env:
                 - name: POD_NAMESPACE

@@ -168,35 +168,8 @@ platform monitor alerts when a raw Samba folder is blocked by the project
 allow-list, a DICOM study is headed to the fallback project because its routing
 field does not match `subject@group/project`, or the edge heartbeat is stale.
 
-Raw resources may contain nested directories. The management-side upload
-deployment applies a guarded startup patch to xnat-ingest v5 so it creates the
-matching parent directories in its temporary `.RESOURCE-upload` tree before
-hard-linking each file. Without this, the complete session is downloaded from
-S3 and then fails with `FileNotFoundError` on the first nested file. The staged
-S3 session is retained on failure and is safe to retry after the patch. Generic
-file-set resources use xnatpy's `per_file` upload method: the scanner `.dat`
-files are effectively incompressible, so the default `tgz_file` method wastes a
-long single-CPU pass and temporary disk building a roughly 60 GB archive. There
-are only tens of files in these resources, and `per_file` preserves their
-relative subdirectory paths.
-
-The patch also pins a loaded file-set's path and checksum root to its resource
-directory. The underlying `FileSet.parent` otherwise collapses a single common
-top-level directory, so a resource whose files all live under one folder fails
-before upload with `Checksum keys do not match`: manifest keys retain that
-folder but calculated keys omit it. The pinned root preserves the manifest and
-XNAT path layout for both one-folder and multi-folder resources.
-
-The same guarded startup patch also works around two retry bugs in the deployed
-xnat-ingest/XNATPy versions: `per_file` now ignores directory entries returned
-by `rglob`, and a staged session resumes an existing resource when its checksums
-are incomplete. The label-only `SessionListing.all_uploaded` fast path is
-disabled because it treats any existing resource label as complete without
-checking a single file. Resumed files are uploaded with overwrite enabled, then
-the normal post-upload checksum comparison verifies the complete resource. If
-site-wide XNAT checksums are disabled, the importer compares the full set of
-URI-relative paths and exact sizes instead. It also skips `pullDataFromHeaders`
-for sessions without a `DICOM` resource so XNAT never tries to parse large raw
-scanner files as DICOM.
-Without these fixes, a nested directory raises `The path points to a non-file
-object`, and the next loop skips the partially uploaded resource forever.
+Raw resources may contain nested directories. The central uploader keeps their
+relative paths, sends each file on its own (scanner `.dat` files do not compress),
+adds later batches to the existing resource, and sends a truncated file again.
+See "The upload adapter" in [components/xnat-ingest.md](components/xnat-ingest.md).
+A session that fails stays staged and is retried.

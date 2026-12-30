@@ -180,8 +180,8 @@ class ArchiveCompletionTests(unittest.TestCase):
                 marker.touch()
             block = block.replace('"/data/xnat/archive"', repr(archive))
             environ = {'S3_BUCKET': 'b', 'AWS_ENDPOINT_URL': 'e', 'S3_ACCESS_KEY': 'a',
-                       'S3_SECRET_KEY': 's', 'XINGEST_HOST': 'h', 'XINGEST_USER': 'u',
-                       'XINGEST_PASS': 'p', 'FILER_URL': 'http://filer',
+                       'S3_SECRET_KEY': 's', 'ACFLOW_HOST': 'h', 'ACFLOW_USER': 'u',
+                       'ACFLOW_PASS': 'p', 'FILER_URL': 'http://filer',
                        'OBJECT_STORE_SESSIONS': archive + '/store'}
             modules = {'boto3': SimpleNamespace(client=lambda *_a, **_kw: s3),
                        'xnat': SimpleNamespace(connect=connect)}
@@ -339,18 +339,6 @@ class ArchiveCompletionTests(unittest.TestCase):
             {'v': {'METADATA.yaml': b'?', '1.R/FILES/sub/METADATA.yaml': b'new', '1.R/FILES/a': b'x'}},
             {'v': {'1/FILES/sub/METADATA.yaml': b'old', '1/FILES/a': b'x'}})
         self.assert_held(operations, 'v')
-
-    def test_uploader_leaves_matching_files_alone(self):
-        """The startup patch may resume a resource only if a staged file is missing or differs."""
-        source = TEMPLATE.read_text()
-        start = source.index('complete_without_checksums = (')
-        code = source[start:source.index('\\n        if checksums', start)].replace('\\n', '\n')
-        for local, complete in (({'a': 1}, True), ({'a': 2}, False), ({'a': 1, 'new': 1}, False), ({}, False)):
-            with self.subTest(local=local):
-                scope = {'checksums': {'a': '', 'older': ''}, 'local_sizes': local,
-                         'remote_sizes': {'a': 1, 'older': 5}}
-                exec(code, scope)
-                self.assertEqual(scope['complete_without_checksums'], complete)
 
 
 if __name__ == '__main__':

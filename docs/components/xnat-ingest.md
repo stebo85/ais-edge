@@ -11,7 +11,11 @@ is the AIS-maintained Python tool that:
 
 We run it as two separate pods:
 - **`xnat-ingest sort`** on each edge VM
-- **`xnat-ingest upload`** on the management node
+- **`accessionflow store xnat`** on the management node
+
+accessionflow is the new name of xnat-ingest (from 0.18.0). The uploader runs the
+unmodified upstream image. The edge sorter stays on xnat-ingest v5, see
+[Why the edge sorter is still v5](#why-the-edge-sorter-is-still-v5).
 
 ## Role in this stack
 
@@ -40,7 +44,7 @@ pulls from SeaweedFS and pushes to XNAT.
 
 ### Same-size corrections
 
-XNAT stores no checksums here, so `xnat-ingest` treats a resource as uploaded
+XNAT stores no checksums here, so the uploader treats a resource as uploaded
 when its paths and sizes match. Before a staged session leaves `staged/`, the
 upload pod therefore compares every staged file byte by byte with the file in the
 XNAT archive.
@@ -87,27 +91,55 @@ attempt and can be deleted.
 
 Limits:
 
-- `xnat-ingest` never uploads a file named `MANIFEST.json`. If raw data contains
+- The uploader never uploads a file named `MANIFEST.json`. If raw data contains
   one below the top level, the session stays in `staged/` until that file is
   uploaded to XNAT by hand.
+- XNAT 1.10.3 refuses files with a `%` in the name (HTTP 405). Such a session stays
+  in `staged/` and the uploader logs the error every round. Rename the file at the
+  source.
 - While a session waits in `staged/`, a newer batch replaces its files of the same
   name. The newest correction wins.
+
+### The upload adapter
+
+`store_staged_sessions` in `xnat-upload.yaml.tpl` starts the upstream command and
+changes six things, each with its reason in the script:
+
+1. XNAT session labels are `<subject>_<visit>`, not the visit alone.
+2. Raw uploads take their modality from the edge's `METADATA.yaml`.
+3. A later batch adds its new files to an existing resource, and a file whose size
+   differs is sent again. Same-size files are never overwritten.
+4. Files that all sit in one subfolder keep that folder in their names.
+5. The XNAT login may take up to 60 seconds.
+6. File names are encoded for the URL, so `+`, `#` and `?` survive.
+
+It accepts one accessionflow version and stops the pod for any other. To upgrade:
+read the upstream changes, update the version in the adapter and in
+`scripts/04-deploy-xnat-upload.sh`, run `tests/test_store_adapter.py` inside the
+new image, then `tests/upstream-uploader/uploader-canary.py` in a test pod with its
+own object store. The live SeaweedFS has no free volumes for a new bucket.
+
+### Why the edge sorter is still v5
+
+`accessionflow collate orthanc` 0.21.1 is not safe for this Orthanc yet
+(measured 2026-12-30, 26 studies):
+
+- It refuses a whole study when two series share a SeriesNumber and description.
+  3 of the 26 studies do: Siemens sends two `PhoenixZIPReport` series numbered 99.
+- It stages every study again that has both the ready and the skip label. v5
+  leaves both labels on, so all 26 studies would be sent again.
+- It names XNAT sessions and routes projects from single DICOM tags. The
+  `subject@group/project` routing would still need our own step.
+
+Check these again when upstream changes the collator.
 
 ## Where it runs
 
 | Pod | Cluster | Namespace | Image |
 |---|---|---|---|
-| `xnat-ingest-sort` | edge | `xnat-ingest` | `docker.io/library/xnat-ingest:logging-v1` |
+| `xnat-ingest-sort` | edge | `xnat-ingest` | `ghcr.io/akshitbeniwal/xnat-ingest:v5` |
 | `s3-uploader` | edge | `xnat-ingest` | `rclone/rclone` (NOT xnat-ingest) |
-| `xnat-ingest-upload` | mgmt | `xnat-upload` | `docker.io/library/xnat-ingest:logging-v1` |
-
-The `:logging-v1` tag is our **local fork** with one minimal patch
-(JSON log output via `AIS_LOG_FORMAT=json`). The image is built from
-the fork at `/home/ubuntu/tmp/xnat-ingest-fork`, exported to a tar via
-`docker save`, and imported into k0s containerd via `ctr image import`
-on both the management host and each edge worker. See
-the upstream PR (in progress) for the full
-diff and rebuild instructions.
+| `xnat-ingest-upload` | mgmt | `xnat-upload` | `ghcr.io/australian-imaging-service/accessionflow:0.21.1` |
 
 ## Configuration
 
@@ -121,10 +153,10 @@ diff and rebuild instructions.
 | `config/edge-nodes.env` | per-edge `PROJECT_ID`, `INGEST_LOOP_SECONDS`, `INGEST_WAIT_PERIOD` |
 
 Important env vars on each pod:
-- `AIS_LOG_FORMAT=json` — enable our fork's JSON log output (drops to
-  text format if unset, so the upstream image still works)
+- `AIS_LOG_FORMAT=json` — JSON log output
 - `AWS_ENDPOINT_URL` (upload pod only) — points boto3 at SeaweedFS
-- `XINGEST_HOST/USER/PASS` — XNAT REST credentials
+- `ACFLOW_HOST/USER/PASS` — XNAT REST credentials (accessionflow ignores the old
+  `XINGEST_*` names without an error)
 
 ### s3-uploader event schema
 
