@@ -47,7 +47,7 @@ wait_pods_ready() {
 # cert-manager
 if ! kubectl get namespace cert-manager &>/dev/null; then
     echo "Installing cert-manager..."
-    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.4/cert-manager.yaml
+    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
     wait_pods_ready cert-manager
 else
     echo "cert-manager: already installed"
